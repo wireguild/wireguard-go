@@ -31,19 +31,34 @@ type rateJuggler struct {
 	changing      atomic.Bool
 }
 
+type wintunSession interface {
+	ReceivePacket() ([]byte, error)
+	ReleaseReceivePacket([]byte)
+	AllocateSendPacket(int) ([]byte, error)
+	SendPacket([]byte)
+	End()
+}
+
 type NativeTun struct {
-	wt        *wintun.Adapter
-	name      string
-	handle    windows.Handle
-	rate      rateJuggler
-	session   wintun.Session
-	readWait  windows.Handle
-	events    chan Event
-	running   sync.WaitGroup
-	closeOnce sync.Once
-	close     atomic.Bool
-	forcedMTU int
-	outSizes  []int
+	wt       *wintun.Adapter
+	name     string
+	luid     uint64
+	rate     rateJuggler
+	session  wintunSession
+	readWait windows.Handle
+	events   chan Event
+
+	// Serialize readers so a single SetEvent always wakes the only waiter.
+	// Close takes both locks before freeing the session.
+	readMu, writeMu sync.Mutex
+	closeOnce       sync.Once
+	closed          atomic.Bool
+	closeErr        error
+
+	mtuMu       sync.Mutex
+	mtu         int
+	stopMonitor chan struct{}
+	monitor     sync.WaitGroup
 }
 
 var (
@@ -57,40 +72,82 @@ func procyield(cycles uint32)
 //go:linkname nanotime runtime.nanotime
 func nanotime() int64
 
-// CreateTUN creates a Wintun interface with the given name. Should a Wintun
-// interface with the same name exist, it is reused.
+// CreateTUN creates a new Wintun adapter. Use OpenTUN to attach to an existing one.
 func CreateTUN(ifname string, mtu int) (Device, error) {
 	return CreateTUNWithRequestedGUID(ifname, WintunStaticRequestedGUID, mtu)
 }
 
-// CreateTUNWithRequestedGUID creates a Wintun interface with the given name and
-// a requested GUID. Should a Wintun interface with the same name exist, it is reused.
+// CreateTUNWithRequestedGUID creates a new adapter with a requested GUID.
+// As in CreateTUN, nonpositive MTUs select a fixed MTU of 1420.
 func CreateTUNWithRequestedGUID(ifname string, requestedGUID *windows.GUID, mtu int) (Device, error) {
-	wt, err := wintun.CreateAdapter(ifname, WintunTunnelType, requestedGUID)
+	if mtu <= 0 {
+		mtu = defaultWintunMTU
+	}
+	tun, err := CreateTUNWithOptions(ifname, WintunOptions{RequestedGUID: requestedGUID, MTU: mtu})
 	if err != nil {
-		return nil, fmt.Errorf("Error creating interface: %w", err)
+		return nil, err
+	}
+	return tun, nil
+}
+
+// WintunOptions configures a Windows adapter and its session.
+type WintunOptions struct {
+	// RequestedGUID applies only to creation. Nil lets Windows choose.
+	RequestedGUID *windows.GUID
+	// MTU pins the reported MTU. Zero tracks Windows (see ForceMTU).
+	MTU int
+}
+
+// CreateTUNWithOptions creates an adapter and starts a session on it.
+func CreateTUNWithOptions(ifname string, opts WintunOptions) (*NativeTun, error) {
+	return startWintun(ifname, opts, false)
+}
+
+// OpenTUN starts a session on an existing adapter without creating one.
+func OpenTUN(ifname string, opts WintunOptions) (*NativeTun, error) {
+	if opts.RequestedGUID != nil {
+		return nil, errors.New("RequestedGUID cannot be used with OpenTUN")
+	}
+	return startWintun(ifname, opts, true)
+}
+
+func startWintun(ifname string, opts WintunOptions, openExisting bool) (*NativeTun, error) {
+	if opts.MTU < 0 {
+		return nil, errors.New("negative Wintun MTU")
+	}
+	var wt *wintun.Adapter
+	var err error
+	if openExisting {
+		wt, err = wintun.OpenAdapter(ifname)
+		if err != nil {
+			return nil, fmt.Errorf("open Wintun adapter: %w", err)
+		}
+	} else {
+		wt, err = wintun.CreateAdapter(ifname, WintunTunnelType, opts.RequestedGUID)
+		if err != nil {
+			return nil, fmt.Errorf("create Wintun adapter: %w", err)
+		}
 	}
 
-	forcedMTU := 1420
-	if mtu > 0 {
-		forcedMTU = mtu
+	session, err := wt.StartSession(8 << 20)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("start Wintun session: %w", err), wt.Close())
 	}
-
+	wait := session.ReadWaitEvent()
+	if wait == 0 || wait == windows.InvalidHandle {
+		session.End()
+		return nil, errors.Join(errors.New("invalid Wintun read event"), wt.Close())
+	}
 	tun := &NativeTun{
-		wt:        wt,
-		name:      ifname,
-		handle:    windows.InvalidHandle,
-		events:    make(chan Event, 10),
-		forcedMTU: forcedMTU,
+		wt: wt, name: ifname, luid: wt.LUID(),
+		session: session, readWait: wait,
+		events: make(chan Event, 1),
+		mtu:    opts.MTU,
 	}
-
-	tun.session, err = wt.StartSession(0x800000) // Ring capacity, 8 MiB
-	if err != nil {
-		tun.wt.Close()
-		close(tun.events)
-		return nil, fmt.Errorf("Error starting session: %w", err)
+	if opts.MTU == 0 {
+		tun.mtu = defaultWintunMTU
+		tun.startMonitor()
 	}
-	tun.readWait = tun.session.ReadWaitEvent()
 	return tun, nil
 }
 
@@ -107,34 +164,26 @@ func (tun *NativeTun) Events() <-chan Event {
 }
 
 func (tun *NativeTun) Close() error {
-	var err error
 	tun.closeOnce.Do(func() {
-		tun.close.Store(true)
-		windows.SetEvent(tun.readWait)
-		tun.running.Wait()
-		tun.session.End()
-		if tun.wt != nil {
-			tun.wt.Close()
-		}
+		tun.closed.Store(true)
+		wakeErr := windows.SetEvent(tun.readWait)
+		tun.mtuMu.Lock()
+		tun.stopMonitorLocked()
 		close(tun.events)
+		tun.mtuMu.Unlock()
+		tun.monitor.Wait()
+
+		tun.readMu.Lock()
+		defer tun.readMu.Unlock()
+		tun.writeMu.Lock()
+		defer tun.writeMu.Unlock()
+		tun.session.End()
+		tun.closeErr = wakeErr
+		if tun.wt != nil {
+			tun.closeErr = errors.Join(wakeErr, tun.wt.Close())
+		}
 	})
-	return err
-}
-
-func (tun *NativeTun) MTU() (int, error) {
-	return tun.forcedMTU, nil
-}
-
-// TODO: This is a temporary hack. We really need to be monitoring the interface in real time and adapting to MTU changes.
-func (tun *NativeTun) ForceMTU(mtu int) {
-	if tun.close.Load() {
-		return
-	}
-	update := tun.forcedMTU != mtu
-	tun.forcedMTU = mtu
-	if update {
-		tun.events <- EventMTUUpdate
-	}
+	return tun.closeErr
 }
 
 func (tun *NativeTun) BatchSize() int {
@@ -142,19 +191,17 @@ func (tun *NativeTun) BatchSize() int {
 	return 1
 }
 
-// Note: Read() and Write() assume the caller comes only from a single thread; there's no locking.
-
 func (tun *NativeTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
-	tun.running.Add(1)
-	defer tun.running.Done()
+	tun.readMu.Lock()
+	defer tun.readMu.Unlock()
 retry:
-	if tun.close.Load() {
+	if tun.closed.Load() {
 		return 0, os.ErrClosed
 	}
 	start := nanotime()
 	shouldSpin := tun.rate.current.Load() >= spinloopRateThreshold && uint64(start-tun.rate.nextStartTime.Load()) <= rateMeasurementGranularity*2
 	for {
-		if tun.close.Load() {
+		if tun.closed.Load() {
 			return 0, os.ErrClosed
 		}
 		packet, err := tun.session.ReceivePacket()
@@ -167,7 +214,10 @@ retry:
 			return 1, nil
 		case windows.ERROR_NO_MORE_ITEMS:
 			if !shouldSpin || uint64(nanotime()-start) >= spinloopDuration {
-				windows.WaitForSingleObject(tun.readWait, windows.INFINITE)
+				// Bound the wait in case SetEvent fails during shutdown.
+				if _, err := windows.WaitForSingleObject(tun.readWait, 1000); err != nil {
+					return 0, fmt.Errorf("wait for Wintun packet: %w", err)
+				}
 				goto retry
 			}
 			procyield(1)
@@ -182,9 +232,9 @@ retry:
 }
 
 func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
-	tun.running.Add(1)
-	defer tun.running.Done()
-	if tun.close.Load() {
+	tun.writeMu.Lock()
+	defer tun.writeMu.Unlock()
+	if tun.closed.Load() {
 		return 0, os.ErrClosed
 	}
 
@@ -212,12 +262,10 @@ func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
 
 // LUID returns Windows interface instance ID.
 func (tun *NativeTun) LUID() uint64 {
-	tun.running.Add(1)
-	defer tun.running.Done()
-	if tun.close.Load() {
+	if tun.closed.Load() {
 		return 0
 	}
-	return tun.wt.LUID()
+	return tun.luid
 }
 
 // RunningVersion returns the running version of the Wintun driver.
