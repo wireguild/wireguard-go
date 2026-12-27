@@ -38,6 +38,34 @@ This runs on macOS using the utun driver. It does not yet support sticky sockets
 
 Windows builds use the [WireGuild Go bindings](https://github.com/wireguild/wintun-go) for [Wintun](https://www.wintun.net/). Place the official `wintun.dll` for the target architecture next to the executable.
 
+The existing constructors retain a single packet per read, an 8 MiB ring and adaptive spinning for up to 12.5 µs at high rates. Windows applications can tune both sides of the tunnel independently.
+
+```go
+bind, err := conn.NewWinRingBindWithBatchSize(16)
+if err != nil {
+    return err
+}
+nic, err := tun.CreateTUNWithOptions("WireGuild", tun.WintunOptions{
+    RingCapacity: 8 << 20,
+    BatchSize:    16,
+    MTU:          1420,
+})
+if err != nil {
+    return err
+}
+dev := device.NewDevice(nic, bind, logger)
+```
+
+- `tun.OpenTUN` starts a session on an existing adapter. Keep its original owner alive. `CreateTUNWithOptions` creates a new adapter.
+- A zero MTU in the new options follows the smallest available IPv4 or IPv6 interface MTU, polled once per second. `ForceMTU(0)` resumes tracking. The legacy constructors retain their fixed 1420 fallback.
+- Ring capacity must be a power of two between 128 KiB and 64 MiB. `nic.Stats().SendRingDrops` counts packets dropped when the Wintun send ring fills.
+- Batch limits are 1, 8, 16, 32 or 64. Reads return available packets without waiting to fill a batch. Check `bind.BatchSize()` because Windows can fall back to the standard UDP bind when registered I/O is unavailable.
+- A negative `SpinDuration` disables adaptive spinning. A positive duration sets its upper bound.
+
+The [Windows driver workflow](.github/workflows/wintun.yml) uses a pinned Wintun bindings checkout in a temporary Go workspace. The regular module build still uses the version in `go.mod`. The driver tests require an elevated, disposable Windows machine. They assign 192.0.2.1/30 and 2001:db8:fe::1/126 to a temporary adapter and exercise a second peer over loopback.
+
+The benchmarks compare the pre-batching revision and the current build on the same runner. One tunnel benchmark operation sends 32 UDP requests. Throughput counts successfully echoed payload bytes once. Latency percentiles cover the last 65,536 successful replies at most. CPU (100% per logical core) and working set include both peers and the test harness. Compare loss and latency together with throughput before selecting production settings.
+
 ### FreeBSD
 
 This will run on FreeBSD. It does not yet support sticky sockets. Fwmark is mapped to `SO_USER_COOKIE`.
