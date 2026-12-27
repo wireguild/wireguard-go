@@ -35,7 +35,7 @@ func testNativeTun(t *testing.T, session wintunSession) *NativeTun {
 		t.Fatal(err)
 	}
 	tun := &NativeTun{
-		session: session, readWait: event, events: make(chan Event, 1),
+		batchSize: 1, session: session, readWait: event, events: make(chan Event, 1),
 		mtu: defaultWintunMTU,
 	}
 	t.Cleanup(func() {
@@ -109,5 +109,108 @@ func TestNativeTunMTUMonitor(t *testing.T) {
 	}
 	if tun.stopMonitor != nil {
 		t.Fatal("MTU monitor still active")
+	}
+}
+
+func TestWintunOptions(t *testing.T) {
+	var defaults WintunOptions
+	if err := defaults.normalize(); err != nil || defaults.RingCapacity != 8<<20 || defaults.BatchSize != 1 || defaults.SpinDuration != 12500*time.Nanosecond {
+		t.Fatalf("defaults: %+v, %v", defaults, err)
+	}
+	for _, opts := range []WintunOptions{
+		{RingCapacity: 128 << 10, SpinDuration: -1},
+		{RingCapacity: 64 << 20, SpinDuration: time.Microsecond},
+	} {
+		if err := opts.normalize(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, opts := range []WintunOptions{
+		{BatchSize: 2}, {BatchSize: 128}, {RingCapacity: 64 << 10},
+		{RingCapacity: 3 << 20}, {RingCapacity: 128 << 20}, {MTU: -1},
+	} {
+		if err := opts.normalize(); err == nil {
+			t.Errorf("accepted %+v", opts)
+		}
+	}
+	if _, err := OpenTUN("", WintunOptions{RequestedGUID: &windows.GUID{}}); err == nil {
+		t.Fatal("OpenTUN accepted RequestedGUID")
+	}
+}
+
+type packetSession struct {
+	stubSession
+	packets     [][]byte
+	released    int
+	allocations int
+	sent        []byte
+}
+
+func (s *packetSession) ReceivePacket() ([]byte, error) {
+	if len(s.packets) == 0 {
+		return nil, windows.ERROR_NO_MORE_ITEMS
+	}
+	p := s.packets[0]
+	s.packets = s.packets[1:]
+	return p, nil
+}
+
+func (s *packetSession) ReleaseReceivePacket(packet []byte) {
+	s.released++
+	clear(packet)
+}
+
+func (s *packetSession) AllocateSendPacket(n int) ([]byte, error) {
+	s.allocations++
+	if s.allocations == 2 {
+		return nil, windows.ERROR_BUFFER_OVERFLOW
+	}
+	return make([]byte, n), nil
+}
+
+func (s *packetSession) SendPacket(p []byte) { s.sent = append(s.sent, p...) }
+
+func TestWintunReadBatch(t *testing.T) {
+	for _, size := range []int{1, 8, 16, 32, 64} {
+		opts := WintunOptions{BatchSize: size}
+		if err := opts.normalize(); err != nil {
+			t.Fatal(err)
+		}
+		s := &packetSession{}
+		tun := testNativeTun(t, s)
+		tun.batchSize = opts.BatchSize
+		bufs := make([][]byte, size+1)
+		sizes := make([]int, len(bufs))
+		for i := range bufs {
+			bufs[i] = []byte{42, 0, 0}
+			s.packets = append(s.packets, []byte{byte(i), 99})
+		}
+		n, err := tun.Read(bufs, sizes, 1)
+		if n != size || err != nil || s.released != size {
+			t.Fatalf("batch %d: Read = %d, %v, released %d", size, n, err, s.released)
+		}
+		for i := range n {
+			if sizes[i] != 2 || bufs[i][0] != 42 || bufs[i][1] != byte(i) || bufs[i][2] != 99 {
+				t.Fatalf("packet %d: %v, length %d", i, bufs[i], sizes[i])
+			}
+		}
+		if n, err := tun.Read(bufs, sizes, 1); n != 1 || err != nil || s.released != size+1 || bufs[0][1] != byte(size) {
+			t.Fatalf("partial batch: Read = %d, %v, released %d", n, err, s.released)
+		}
+	}
+}
+
+func TestWintunSendRingDrops(t *testing.T) {
+	s := &packetSession{}
+	tun := testNativeTun(t, s)
+	n, err := tun.Write([][]byte{{0, 1}, {0, 2}, {0, 3}}, 1)
+	if err != nil || n != 3 || len(s.sent) != 2 || s.sent[0] != 1 || s.sent[1] != 3 {
+		t.Fatalf("Write = %d, %v, sent %v", n, err, s.sent)
+	}
+	if err := tun.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := tun.Stats().SendRingDrops; got != 1 {
+		t.Fatalf("SendRingDrops = %d", got)
 	}
 }

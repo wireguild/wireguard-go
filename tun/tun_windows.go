@@ -8,6 +8,7 @@ package tun
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -40,13 +41,16 @@ type wintunSession interface {
 }
 
 type NativeTun struct {
-	wt       *wintun.Adapter
-	name     string
-	luid     uint64
-	rate     rateJuggler
-	session  wintunSession
-	readWait windows.Handle
-	events   chan Event
+	wt            *wintun.Adapter
+	name          string
+	luid          uint64
+	rate          rateJuggler
+	session       wintunSession
+	readWait      windows.Handle
+	events        chan Event
+	batchSize     int
+	spinDuration  uint64
+	sendRingDrops atomic.Uint64
 
 	// Serialize readers so a single SetEvent always wakes the only waiter.
 	// Close takes both locks before freeing the session.
@@ -96,6 +100,37 @@ type WintunOptions struct {
 	RequestedGUID *windows.GUID
 	// MTU pins the reported MTU. Zero tracks Windows (see ForceMTU).
 	MTU int
+	// RingCapacity in bytes must be a power of two from 128 KiB to 64 MiB.
+	// Zero selects 8 MiB.
+	RingCapacity uint32
+	// BatchSize limits each Read to 1 (default), 8, 16, 32 or 64 packets.
+	BatchSize int
+	// SpinDuration limits adaptive spinning at high rates. Zero keeps
+	// the default 12.5 microseconds. Negative values disable spinning.
+	SpinDuration time.Duration
+}
+
+func (opts *WintunOptions) normalize() error {
+	if opts.MTU < 0 {
+		return errors.New("negative Wintun MTU")
+	}
+	if opts.RingCapacity == 0 {
+		opts.RingCapacity = 8 << 20
+	}
+	if n := opts.RingCapacity; n < wintun.RingCapacityMin || n > wintun.RingCapacityMax || n&(n-1) != 0 {
+		return fmt.Errorf("invalid Wintun ring capacity: %d", n)
+	}
+	switch opts.BatchSize {
+	case 0:
+		opts.BatchSize = 1
+	case 1, 8, 16, 32, 64:
+	default:
+		return fmt.Errorf("invalid Wintun batch size: %d", opts.BatchSize)
+	}
+	if opts.SpinDuration == 0 {
+		opts.SpinDuration = time.Duration(spinloopDuration)
+	}
+	return nil
 }
 
 // CreateTUNWithOptions creates an adapter and starts a session on it.
@@ -112,8 +147,8 @@ func OpenTUN(ifname string, opts WintunOptions) (*NativeTun, error) {
 }
 
 func startWintun(ifname string, opts WintunOptions, openExisting bool) (*NativeTun, error) {
-	if opts.MTU < 0 {
-		return nil, errors.New("negative Wintun MTU")
+	if err := opts.normalize(); err != nil {
+		return nil, err
 	}
 	var wt *wintun.Adapter
 	var err error
@@ -129,7 +164,7 @@ func startWintun(ifname string, opts WintunOptions, openExisting bool) (*NativeT
 		}
 	}
 
-	session, err := wt.StartSession(8 << 20)
+	session, err := wt.StartSession(opts.RingCapacity)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("start Wintun session: %w", err), wt.Close())
 	}
@@ -139,6 +174,7 @@ func startWintun(ifname string, opts WintunOptions, openExisting bool) (*NativeT
 		return nil, errors.Join(errors.New("invalid Wintun read event"), wt.Close())
 	}
 	tun := &NativeTun{
+		batchSize: opts.BatchSize, spinDuration: uint64(max(0, opts.SpinDuration)),
 		wt: wt, name: ifname, luid: wt.LUID(),
 		session: session, readWait: wait,
 		events: make(chan Event, 1),
@@ -187,33 +223,59 @@ func (tun *NativeTun) Close() error {
 }
 
 func (tun *NativeTun) BatchSize() int {
-	// TODO: implement batching with wintun
-	return 1
+	return tun.batchSize
+}
+
+// WintunStats contains cumulative counters for this session.
+type WintunStats struct {
+	// SendRingDrops counts packets consumed by Write but discarded when
+	// the send ring was full. Write continues with the remaining packets.
+	SendRingDrops uint64
+}
+
+// Stats remains available after Close.
+func (tun *NativeTun) Stats() WintunStats {
+	return WintunStats{SendRingDrops: tun.sendRingDrops.Load()}
 }
 
 func (tun *NativeTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	tun.readMu.Lock()
 	defer tun.readMu.Unlock()
-retry:
 	if tun.closed.Load() {
 		return 0, os.ErrClosed
 	}
+	limit := min(len(bufs), tun.batchSize)
+	if limit == 0 || len(sizes) < limit || offset < 0 {
+		return 0, os.ErrInvalid
+	}
+	n := 0
+retry:
 	start := nanotime()
-	shouldSpin := tun.rate.current.Load() >= spinloopRateThreshold && uint64(start-tun.rate.nextStartTime.Load()) <= rateMeasurementGranularity*2
-	for {
+	shouldSpin := tun.spinDuration != 0 && tun.rate.current.Load() >= spinloopRateThreshold && uint64(start-tun.rate.nextStartTime.Load()) <= rateMeasurementGranularity*2
+	for n < limit {
 		if tun.closed.Load() {
-			return 0, os.ErrClosed
+			return n, os.ErrClosed
+		}
+		if offset > len(bufs[n]) {
+			return n, os.ErrInvalid
 		}
 		packet, err := tun.session.ReceivePacket()
 		switch err {
 		case nil:
-			n := copy(bufs[0][offset:], packet)
-			sizes[0] = n
+			if len(packet) > len(bufs[n])-offset {
+				tun.session.ReleaseReceivePacket(packet)
+				return n, io.ErrShortBuffer
+			}
+			sizes[n] = copy(bufs[n][offset:], packet)
 			tun.session.ReleaseReceivePacket(packet)
-			tun.rate.update(uint64(n))
-			return 1, nil
+			tun.rate.update(uint64(sizes[n]))
+			n++
 		case windows.ERROR_NO_MORE_ITEMS:
-			if !shouldSpin || uint64(nanotime()-start) >= spinloopDuration {
+			// Wait only for the first packet. Return a partial batch immediately.
+			if n > 0 {
+				return n, nil
+			}
+			if !shouldSpin || uint64(nanotime()-start) >= tun.spinDuration {
 				// Bound the wait in case SetEvent fails during shutdown.
 				if _, err := windows.WaitForSingleObject(tun.readWait, 1000); err != nil {
 					return 0, fmt.Errorf("wait for Wintun packet: %w", err)
@@ -221,14 +283,15 @@ retry:
 				goto retry
 			}
 			procyield(1)
-			continue
 		case windows.ERROR_HANDLE_EOF:
-			return 0, os.ErrClosed
+			return n, os.ErrClosed
 		case windows.ERROR_INVALID_DATA:
-			return 0, errors.New("Send ring corrupt")
+			return n, errors.New("Wintun send ring corrupt")
+		default:
+			return n, fmt.Errorf("read Wintun packet: %w", err)
 		}
-		return 0, fmt.Errorf("Read failed: %w", err)
 	}
+	return n, nil
 }
 
 func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
@@ -239,6 +302,9 @@ func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
 	}
 
 	for i, buf := range bufs {
+		if offset < 0 || offset >= len(buf) || len(buf)-offset > wintun.PacketSizeMax {
+			return i, os.ErrInvalid
+		}
 		packetSize := len(buf) - offset
 		tun.rate.update(uint64(packetSize))
 
@@ -252,7 +318,7 @@ func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
 		case windows.ERROR_HANDLE_EOF:
 			return i, os.ErrClosed
 		case windows.ERROR_BUFFER_OVERFLOW:
-			continue // Dropping when ring is full.
+			tun.sendRingDrops.Add(1)
 		default:
 			return i, fmt.Errorf("Write failed: %w", err)
 		}
