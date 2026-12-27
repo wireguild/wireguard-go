@@ -59,6 +59,32 @@ go test ./...
 
 On Unix, `make` builds the same binary and `make install` installs it under `$(PREFIX)/bin`.
 
+## Device API
+
+Use `dev.PeerStats(publicKey)` to read `RxBytes`, `TxBytes` and `LastHandshake` without parsing UAPI output. The second return value is false for an unknown peer. For a known peer, a zero `time.Time` means no handshake has completed.
+
+`dev.SetListenPort(port)` rebinds a running device immediately or configures the next `Up` while down. Pass zero to request an automatically assigned port. Read the selected port with `dev.ListenPort()` after the bind succeeds. Opening a new port closes the old sockets first. If opening fails, the port resets to zero and you must rebind to resume receiving traffic.
+
+### Linux traffic classification
+
+Both options are off by default and apply to all peers on the device.
+
+- `WG_COPY_DSCP=1` copies the inner packet's DSCP to the outer IP header. This exposes the traffic class to observers along the tunnel path.
+- `WG_ECN=1` enables [RFC 6040](https://www.rfc-editor.org/rfc/rfc6040#section-4) normal mode. Only enable it when all peers support ECN decapsulation. WireGuard does not negotiate this setting.
+
+Go callers can select the same options independently when creating a bind for `device.NewDevice`.
+
+```go
+bind, err := conn.NewStdNetBindWithTrafficClass(conn.TrafficClassConfig{
+    CopyDSCP: true,
+    ECN:      true,
+})
+if err != nil {
+    return err
+}
+dev := device.NewDevice(tunDevice, bind, logger)
+```
+
 ## Userspace networking
 
 The [netstack adapter](tun/netstack) uses the gVisor `go` branch at the revision pinned in [go.mod](go.mod). Call `Close` on the device returned by `CreateNetTUN` to shut down the stack. Numeric addresses work without DNS servers. Hostname lookups use only the configured servers.

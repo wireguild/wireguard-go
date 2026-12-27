@@ -150,13 +150,14 @@ func (pair *testPair) Send(tb testing.TB, ping SendDirection, done chan struct{}
 
 // genTestPair creates a testPair.
 func genTestPair(tb testing.TB, realSocket bool) (pair testPair) {
-	cfg, endpointCfg := genConfigs(tb)
-	var binds [2]conn.Bind
 	if realSocket {
-		binds[0], binds[1] = conn.NewDefaultBind(), conn.NewDefaultBind()
-	} else {
-		binds = bindtest.NewChannelBinds()
+		return genTestPairWithBinds(tb, [2]conn.Bind{conn.NewDefaultBind(), conn.NewDefaultBind()})
 	}
+	return genTestPairWithBinds(tb, bindtest.NewChannelBinds())
+}
+
+func genTestPairWithBinds(tb testing.TB, binds [2]conn.Bind) (pair testPair) {
+	cfg, endpointCfg := genConfigs(tb)
 	// Bring up a ChannelTun for each config.
 	for i := range pair {
 		p := &pair[i]
