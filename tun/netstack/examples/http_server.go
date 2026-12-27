@@ -14,9 +14,9 @@ import (
 	"net/http"
 	"net/netip"
 
-	"golang.zx2c4.com/wireguard/conn"
-	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/tun/netstack"
+	"github.com/wireguild/wireguard-go/conn"
+	"github.com/wireguild/wireguard-go/device"
+	"github.com/wireguild/wireguard-go/tun/netstack"
 )
 
 func main() {

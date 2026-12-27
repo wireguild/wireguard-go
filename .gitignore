@@ -1,1 +1,10 @@
-wireguard-go
+.DS_Store
+.idea/
+.vscode/
+/coverage.out
+/coverage.html
+/.cov
+/artifacts/
+/internal/panel/webui/static/console/
+.aiforopenide/
+!.aiforopenide/config.json
