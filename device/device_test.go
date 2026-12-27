@@ -276,6 +276,18 @@ func TestConcurrencySafety(t *testing.T) {
 		}
 	}
 
+	t.Run("peerStats", func(t *testing.T) {
+		pk := pair[1].dev.staticIdentity.publicKey
+		var prev PeerStats
+		for range 1000 {
+			stats, ok := pair[0].dev.PeerStats(pk)
+			if !ok || stats.RxBytes < prev.RxBytes || stats.TxBytes < prev.TxBytes {
+				t.Fatalf("peer counters disappeared or decreased: %+v then (%+v, %v)", prev, stats, ok)
+			}
+			prev = stats
+		}
+	})
+
 	// Change persistent_keepalive_interval concurrently with tunnel use.
 	t.Run("persistentKeepaliveInterval", func(t *testing.T) {
 		var pub NoisePublicKey
