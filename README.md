@@ -36,7 +36,7 @@ This runs on macOS using the utun driver. It does not yet support sticky sockets
 
 ### Windows
 
-Windows builds use [Wintun](https://www.wintun.net/).
+Windows builds use the [WireGuild Go bindings](https://github.com/wireguild/wintun-go) for [Wintun](https://www.wintun.net/). Place the official `wintun.dll` for the target architecture next to the executable.
 
 ### FreeBSD
 

@@ -14,8 +14,8 @@ import (
 	"time"
 	_ "unsafe"
 
+	"github.com/wireguild/wintun-go"
 	"golang.org/x/sys/windows"
-	"golang.zx2c4.com/wintun"
 )
 
 const (
