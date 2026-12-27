@@ -177,7 +177,7 @@ func genTestPair(tb testing.TB, realSocket bool) (pair testPair) {
 			p.dev.Close()
 			continue
 		}
-		endpointCfg[i^1] = fmt.Sprintf(endpointCfg[i^1], p.dev.net.port)
+		endpointCfg[i^1] = fmt.Sprintf(endpointCfg[i^1], p.dev.ListenPort())
 	}
 	for i := range pair {
 		p := &pair[i]
@@ -190,6 +190,99 @@ func genTestPair(tb testing.TB, realSocket bool) (pair testPair) {
 		tb.Cleanup(p.dev.Close)
 	}
 	return
+}
+
+type portTestBind struct {
+	conn.Bind
+	port    uint16
+	openErr error
+}
+
+func (b *portTestBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
+	if b.openErr != nil {
+		return nil, 0, b.openErr
+	}
+	if b.port != 0 {
+		return nil, 0, conn.ErrBindAlreadyOpen
+	}
+	if port == 0 {
+		port = 50000
+	}
+	b.port = port
+	return nil, port, nil
+}
+
+func (b *portTestBind) Close() error {
+	b.port = 0
+	return nil
+}
+
+func TestListenPort(t *testing.T) {
+	tun := tuntest.NewChannelTUN().TUN()
+	<-tun.Events() // Bring the device up explicitly below.
+	bind := &portTestBind{Bind: bindtest.NewChannelBinds()[0]}
+	dev := NewDevice(tun, bind, NewLogger(LogLevelSilent, ""))
+	defer dev.Close()
+
+	check := func(want, bound uint16) {
+		t.Helper()
+		if got := dev.ListenPort(); got != want || bind.port != bound {
+			t.Fatalf("ListenPort = %d, bound = %d, want %d, %d", got, bind.port, want, bound)
+		}
+		cfg, err := dev.IpcGet()
+		if err != nil || cfg != fmt.Sprintf("listen_port=%d\n", want) {
+			t.Fatalf("IpcGet = %q, %v, want listen_port=%d", cfg, err, want)
+		}
+	}
+	if err := dev.SetListenPort(51820); err != nil {
+		t.Fatal(err)
+	}
+	check(51820, 0)
+	if err := dev.Up(); err != nil {
+		t.Fatal(err)
+	}
+	check(51820, 51820)
+	if err := dev.SetListenPort(0); err != nil {
+		t.Fatal(err)
+	}
+	check(50000, 50000)
+	if err := dev.IpcSet("listen_port=51821\n"); err != nil {
+		t.Fatal(err)
+	}
+	check(51821, 51821)
+
+	bind.openErr = fmt.Errorf("port unavailable")
+	if err := dev.SetListenPort(51822); err != bind.openErr {
+		t.Fatalf("SetListenPort error = %v, want %v", err, bind.openErr)
+	}
+	if got := dev.ListenPort(); got != 0 || bind.port != 0 {
+		t.Fatalf("after failed open, ListenPort = %d, bound = %d, want both zero", got, bind.port)
+	}
+}
+
+func TestListenPortConcurrent(t *testing.T) {
+	dev := NewDevice(tuntest.NewChannelTUN().TUN(), bindtest.NewChannelBinds()[0], NewLogger(LogLevelSilent, ""))
+	defer dev.Close()
+	if err := dev.Up(); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 50 {
+			if err := dev.SetListenPort(0); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	for range 50 {
+		if err := dev.IpcSet("listen_port=0\n"); err != nil {
+			t.Error(err)
+		}
+		if dev.ListenPort() == 0 {
+			t.Error("observed an unbound port during rebind")
+		}
+	}
+	wg.Wait()
 }
 
 func TestTwoDevicePing(t *testing.T) {
