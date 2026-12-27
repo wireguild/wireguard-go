@@ -66,9 +66,10 @@ jobs:
           Copy-Item device/wintun_integration_windows_test.go,device/wintun_load* baseline/device/
           go test -C baseline -c -tags=wintun_integration -o ../before.exe ./device
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Remove-Item Env:GOWORK
+          # Keep parent workspace discovery disabled until baseline/go.work exists.
           go -C baseline work init . ../bindings
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Remove-Item Env:GOWORK
           go test -C baseline -c -tags=wintun_integration -o ../bindings-only.exe ./device
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -X utf8 .github/wintun_bench.py
