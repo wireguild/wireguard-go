@@ -59,6 +59,19 @@ go test ./...
 
 On Unix, `make` builds the same binary and `make install` installs it under `$(PREFIX)/bin`.
 
+## Tunnel interoperability tests
+
+The [CI workflow](.github/workflows/test.yml) tests the Linux executable against both kernel WireGuard and the pre-ECN revision `cf69645`. Each run uses two containers on an internal Docker network. The Docker host needs Linux WireGuard and `/dev/net/tun`. Only the test containers need `NET_ADMIN`.
+
+Run the kernel test from the repository root on Linux. Pass a second Linux binary to test against that version instead of the kernel.
+
+```sh
+CGO_ENABLED=0 go build -o artifacts/wireguard-go .
+tests/interop.sh artifacts/wireguard-go
+```
+
+The test checks the handshake, traffic counters, full-MTU IPv4 and IPv6 packets, TCP payload integrity, port conflicts, endpoint roaming and UDP delivery. The broader [namespace suite](tests/netns.sh) is separate and includes NAT and routing tests.
+
 ## Device API
 
 Use `dev.PeerStats(publicKey)` to read `RxBytes`, `TxBytes` and `LastHandshake` without parsing UAPI output. The second return value is false for an unknown peer. For a known peer, a zero `time.Time` means no handshake has completed.

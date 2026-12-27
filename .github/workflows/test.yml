@@ -41,3 +41,36 @@ jobs:
       - name: Test on Windows
         if: runner.os == 'Windows'
         run: go test -count=1 -timeout=5m ./...
+
+  interop:
+    name: Linux tunnel interoperability
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check out the last revision before traffic classification
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: cf6964574d4396c60eacd9a4cbce4f718be7cf3f
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+      - name: Build current and legacy Linux binaries
+        id: binaries
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -o "$RUNNER_TEMP/current" .
+          go build -C baseline -o "$RUNNER_TEMP/legacy" .
+      - name: Test against Linux kernel WireGuard
+        run: |
+          sudo modprobe tun
+          sudo modprobe wireguard
+          tests/interop.sh "$RUNNER_TEMP/current"
+      - name: Test against wireguard-go without ECN
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' }}
+        run: tests/interop.sh "$RUNNER_TEMP/current" "$RUNNER_TEMP/legacy"
