@@ -468,10 +468,34 @@ func (device *Device) BindSetMark(mark uint32) error {
 	return nil
 }
 
+// ListenPort returns the configured UDP listen port, even while the device
+// is down. After a successful bind it returns the actual port selected.
+func (device *Device) ListenPort() uint16 {
+	device.net.RLock()
+	defer device.net.RUnlock()
+	return device.net.port
+}
+
+// SetListenPort sets the UDP listen port. Zero asks the bind to choose a port.
+// If the device is down, the change takes effect on the next Up.
+// Otherwise it closes the current sockets and rebinds immediately.
+// If opening the new sockets fails, the port is reset to zero.
+func (device *Device) SetListenPort(port uint16) error {
+	device.net.Lock()
+	defer device.net.Unlock()
+	device.net.port = port
+	return device.bindUpdateLocked()
+}
+
 func (device *Device) BindUpdate() error {
 	device.net.Lock()
 	defer device.net.Unlock()
 
+	return device.bindUpdateLocked()
+}
+
+// bindUpdateLocked requires device.net to be locked for writing.
+func (device *Device) bindUpdateLocked() error {
 	// close existing sockets
 	if err := closeBindLocked(device); err != nil {
 		return err
