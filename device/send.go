@@ -45,11 +45,12 @@ import (
  */
 
 type QueueOutboundElement struct {
-	buffer  *[MaxMessageSize]byte // slice holding the packet data
-	packet  []byte                // slice of "buffer" (always!)
-	nonce   uint64                // nonce for encryption
-	keypair *Keypair              // keypair for encryption
-	peer    *Peer                 // related peer
+	trafficClass byte
+	buffer       *[MaxMessageSize]byte // slice holding the packet data
+	packet       []byte                // slice of "buffer" (always!)
+	nonce        uint64                // nonce for encryption
+	keypair      *Keypair              // keypair for encryption
+	peer         *Peer                 // related peer
 }
 
 type QueueOutboundElementsContainer struct {
@@ -61,6 +62,7 @@ func (device *Device) NewOutboundElement() *QueueOutboundElement {
 	elem := device.GetOutboundElement()
 	elem.buffer = device.GetMessageBuffer()
 	elem.nonce = 0
+	elem.trafficClass = 0
 	// keypair and peer were cleared (if necessary) by clearPointers.
 	return elem
 }
@@ -271,6 +273,9 @@ func (device *Device) RoutineReadFromTUN() {
 
 			if peer == nil {
 				continue
+			}
+			if device.trafficBind != nil {
+				elem.trafficClass = innerTrafficClass(elem.packet)
 			}
 			elemsForPeer, ok := elemsByPeer[peer]
 			if !ok {
@@ -483,9 +488,14 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 	device.log.Verbosef("%v - Routine: sequential sender - started", peer)
 
 	bufs := make([][]byte, 0, maxBatchSize)
+	var classes []byte
+	if device.trafficBind != nil {
+		classes = make([]byte, 0, maxBatchSize)
+	}
 
 	for elemsContainer := range peer.queue.outbound.c {
 		bufs = bufs[:0]
+		classes = classes[:0]
 		if elemsContainer == nil {
 			return
 		}
@@ -511,12 +521,15 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 				dataSent = true
 			}
 			bufs = append(bufs, elem.packet)
+			if classes != nil {
+				classes = append(classes, elem.trafficClass)
+			}
 		}
 
 		peer.timersAnyAuthenticatedPacketTraversal()
 		peer.timersAnyAuthenticatedPacketSent()
 
-		err := peer.SendBuffers(bufs)
+		err := peer.sendBuffers(bufs, classes)
 		if dataSent {
 			peer.timersDataSent()
 		}

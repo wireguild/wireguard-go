@@ -109,6 +109,23 @@ func main() {
 		return device.LogLevelError
 	}()
 
+	for _, name := range []string{"WG_COPY_DSCP", "WG_ECN"} {
+		switch os.Getenv(name) {
+		case "", "0", "1":
+		default:
+			fmt.Fprintf(os.Stderr, "%s must be 0 or 1\n", name)
+			os.Exit(ExitSetupFailed)
+		}
+	}
+	bind, err := conn.NewStdNetBindWithTrafficClass(conn.TrafficClassConfig{
+		CopyDSCP: os.Getenv("WG_COPY_DSCP") == "1",
+		ECN:      os.Getenv("WG_ECN") == "1",
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(ExitSetupFailed)
+	}
+
 	// open TUN device (or use supplied fd)
 
 	tdev, err := func() (tun.Device, error) {
@@ -222,7 +239,7 @@ func main() {
 		return
 	}
 
-	device := device.NewDevice(tdev, conn.NewDefaultBind(), logger)
+	device := device.NewDevice(tdev, bind, logger)
 
 	logger.Verbosef("Device started")
 

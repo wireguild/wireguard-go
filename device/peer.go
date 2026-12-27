@@ -114,6 +114,10 @@ func (device *Device) NewPeer(pk NoisePublicKey) (*Peer, error) {
 }
 
 func (peer *Peer) SendBuffers(buffers [][]byte) error {
+	return peer.sendBuffers(buffers, nil)
+}
+
+func (peer *Peer) sendBuffers(buffers [][]byte, classes []byte) error {
 	peer.device.net.RLock()
 	defer peer.device.net.RUnlock()
 
@@ -133,7 +137,12 @@ func (peer *Peer) SendBuffers(buffers [][]byte) error {
 	}
 	peer.endpoint.Unlock()
 
-	err := peer.device.net.bind.Send(buffers, endpoint)
+	var err error
+	if classes != nil {
+		err = peer.device.trafficBind.SendWithTrafficClass(buffers, endpoint, classes)
+	} else {
+		err = peer.device.net.bind.Send(buffers, endpoint)
+	}
 	if err == nil {
 		var totalLen uint64
 		for _, b := range buffers {
