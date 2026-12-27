@@ -4,9 +4,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand"
+	"syscall"
 	"testing"
-
-	"golang.org/x/sys/unix"
 )
 
 func checksumRef(b []byte, initial uint16) uint16 {
@@ -58,9 +57,9 @@ func TestPseudoHeaderChecksum(t *testing.T) {
 			rng.Read(srcAddr)
 			rng.Read(dstAddr)
 			rng.Read(buf)
-			phSum := pseudoHeaderChecksumNoFold(unix.IPPROTO_TCP, srcAddr, dstAddr, uint16(length))
+			phSum := pseudoHeaderChecksumNoFold(syscall.IPPROTO_TCP, srcAddr, dstAddr, uint16(length))
 			csum := checksum(buf, phSum)
-			phSumRef := pseudoHeaderChecksumRefNoFold(unix.IPPROTO_TCP, srcAddr, dstAddr, uint16(length))
+			phSumRef := pseudoHeaderChecksumRefNoFold(syscall.IPPROTO_TCP, srcAddr, dstAddr, uint16(length))
 			csumRef := checksumRef(buf, phSumRef)
 			if csum != csumRef {
 				t.Error("Expected checksumRef", csumRef, "got", csum)
