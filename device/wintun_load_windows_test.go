@@ -74,7 +74,7 @@ func loadSockets(b *testing.B, p wintunPair, network string, port uint16) (net.C
 		client, err = d.Dial("tcp4", addr.String())
 		checkWindows(b, err)
 		b.Cleanup(func() { client.Close() })
-		timer := time.AfterFunc(10*time.Second, func() { listener.Close() })
+		timer := time.AfterFunc(10*time.Second, listener.Shutdown)
 		defer timer.Stop()
 		server, err = listener.Accept()
 		checkWindows(b, err)
@@ -238,7 +238,12 @@ func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool) {
 	b.ReportMetric(float64(tx+rx)*rate, "Mbit/s")
 	b.ReportMetric(float64(tx)*rate, "tx-Mbit/s")
 	b.ReportMetric(float64(rx)*rate, "rx-Mbit/s")
-	b.ReportMetric(100*float64(sent-delivered)/float64(sent), "loss-%")
+	if !tcp {
+		b.ReportMetric(float64(sent), "sent")
+		b.ReportMetric(float64(delivered-tx-rx), "late")
+		b.ReportMetric(float64(sent-delivered), "missing")
+		b.ReportMetric(100*float64(sent-delivered)/float64(sent), "loss-%")
+	}
 	b.ReportMetric(float64(processWorkingSet(b))/(1<<20), "working-set-MiB")
 	b.ReportMetric(100*cpu.Seconds()/b.Elapsed().Seconds(), "process-CPU-%")
 }
