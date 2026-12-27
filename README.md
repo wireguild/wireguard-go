@@ -64,7 +64,10 @@ dev := device.NewDevice(nic, bind, logger)
 
 The [Windows driver workflow](.github/workflows/wintun.yml) uses a pinned Wintun bindings checkout in a temporary Go workspace. The regular module build still uses the version in `go.mod`. The driver tests require an elevated, disposable Windows machine. They assign 192.0.2.1/30 and 2001:db8:fe::1/126 to a temporary adapter and exercise a second peer over loopback.
 
-The benchmarks compare the pre-batching revision and the current build on the same runner. One tunnel benchmark operation sends 32 UDP requests. Throughput counts successfully echoed payload bytes once. Latency percentiles cover the last 65,536 successful replies at most. CPU (100% per logical core) and working set include both peers and the test harness. Compare loss and latency together with throughput before selecting production settings.
+The [benchmark runner](.github/wintun_bench.py) compares master, master with the branch's Wintun bindings, and the branch in fresh processes on one Windows runner. The six default-tunnel rounds cover every execution order. The job summary reports medians and the median of paired percentage changes relative to master. The workflow saves raw measurements and separate CPU profiles for 14 days. CPU (100% per logical core) and working set include both peers and the harness.
+
+- Each echo operation sends 32 UDP requests. Goodput counts on-time replies once. RTT percentiles cover up to 65,536 recent on-time replies. A 500 ms burst deadline records a timeout. The client tracks late replies by sequence number and waits up to another 500 ms after measurement for outstanding replies. Loss counts replies still missing at that point. Compare client and server counts to locate the affected direction.
+- Sustained load uses one or four streams in either direction or both simultaneously. Rates count payload delivered during measurement, relative to the Windows host. UDP senders run without pacing, so saturation can cause drops. UDP loss excludes packets recovered during the drain. TCP checks complete ordered delivery, including the drain.
 
 ### FreeBSD
 

@@ -8,12 +8,14 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unsafe"
@@ -89,6 +91,16 @@ foreach ($ip in '192.0.2.1', '2001:db8:fe::1') {
 
 func (p wintunPair) echo(tb testing.TB, v6 bool) *net.UDPConn {
 	tb.Helper()
+	client, _ := p.measuredEcho(tb, v6)
+	return client
+}
+
+type echoCounters struct {
+	read, written uint64
+}
+
+func (p wintunPair) measuredEcho(tb testing.TB, v6 bool) (*net.UDPConn, func() echoCounters) {
+	tb.Helper()
 	local, remote := "192.0.2.1", "192.0.2.2:30000"
 	if v6 {
 		local, remote = "2001:db8:fe::1", "[2001:db8:fe::2]:30000"
@@ -103,34 +115,46 @@ func (p wintunPair) echo(tb testing.TB, v6 bool) *net.UDPConn {
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { client.Close() })
+	var counters echoCounters
 	done := make(chan error, 1)
 	go func() {
 		buf := make([]byte, 1500)
 		for {
 			n, from, err := server.ReadFrom(buf)
 			if err != nil {
-				done <- nil
+				if err == io.EOF {
+					err = nil
+				}
+				done <- err
 				return
 			}
+			counters.read++
 			if _, err = server.WriteTo(buf[:n], from); err != nil {
 				done <- err
 				return
 			}
+			counters.written++
 		}
 	}()
-	tb.Cleanup(func() {
+	// Join the echo goroutine before reading its counters. A client can
+	// receive a reply before WriteTo returns to the server.
+	finish := sync.OnceValue(func() echoCounters {
 		server.Close()
 		if err := <-done; err != nil {
 			tb.Error(err)
 		}
+		return counters
 	})
-	return client
+	tb.Cleanup(func() { finish() })
+	return client, finish
 }
+
+var echoWarmup = [...]int{32, 512, 1360}
 
 func verifyEcho(tb testing.TB, c *net.UDPConn) {
 	tb.Helper()
 	checkWindows(tb, c.SetDeadline(time.Now().Add(10*time.Second)))
-	for i, n := range []int{32, 512, 1360} {
+	for i, n := range echoWarmup {
 		sent := bytes.Repeat([]byte{byte(i + 1)}, n)
 		_, err := c.Write(sent)
 		checkWindows(tb, err)
@@ -176,22 +200,68 @@ func processWorkingSet(tb testing.TB) uintptr {
 	return counters.workingSet
 }
 
+const echoBurst = 32
+
+// Allocate only on a timeout. Keep exact sequence numbers so a duplicate
+// cannot mask a missing response, even across bursts or during the drain.
+type echoTimeouts struct {
+	bursts, late uint64
+	missing      map[uint64]struct{}
+}
+
+func (e *echoTimeouts) record(base uint64, seen uint32) {
+	e.bursts++
+	if e.missing == nil {
+		e.missing = make(map[uint64]struct{})
+	}
+	for i := range echoBurst {
+		if seen&(1<<i) == 0 {
+			e.missing[base+uint64(i)] = struct{}{}
+		}
+	}
+}
+
+func (e *echoTimeouts) recover(id uint64) bool {
+	if _, ok := e.missing[id]; !ok {
+		return false
+	}
+	delete(e.missing, id)
+	e.late++
+	return true
+}
+
+func TestWintunEchoTracking(t *testing.T) {
+	var e echoTimeouts
+	e.record(0, ^uint32(1<<31|1))
+	e.record(echoBurst, ^uint32(1))
+	if e.bursts != 2 || len(e.missing) != 3 || e.recover(1) || e.recover(33) {
+		t.Fatalf("incorrect timeout accounting: %+v", e)
+	}
+	if !e.recover(32) || !e.recover(0) || e.recover(0) || len(e.missing) != 1 || e.late != 2 {
+		t.Fatalf("incorrect late reply accounting: %+v", e)
+	}
+	if !e.recover(31) || len(e.missing) != 0 || e.late != 3 {
+		t.Fatalf("incorrect drain accounting: %+v", e)
+	}
+}
+
 func benchmarkTunnel(b *testing.B, p wintunPair, size int) {
-	c := p.echo(b, false)
+	c, finish := p.measuredEcho(b, false)
 	verifyEcho(b, c)
-	const burst = 32
+	const deadline = 500 * time.Millisecond
+	var timeouts echoTimeouts
 	packet, reply := make([]byte, size), make([]byte, size+1)
-	var sent [burst]time.Time
+	var sent [echoBurst]time.Time
 	samples := make([]time.Duration, 1<<16)
 	var received, total uint64
 	b.ReportAllocs()
 	cpu := processTime(b)
 	for b.Loop() {
-		if err := c.SetDeadline(time.Now().Add(500 * time.Millisecond)); err != nil {
+		if err := c.SetDeadline(time.Now().Add(deadline)); err != nil {
 			b.Fatal(err)
 		}
 		base := total
-		for i := range burst {
+		for i := range echoBurst {
 			binary.LittleEndian.PutUint64(packet, total)
 			sent[i] = time.Now()
 			if _, err := c.Write(packet); err != nil {
@@ -203,6 +273,7 @@ func benchmarkTunnel(b *testing.B, p wintunPair, size int) {
 		for seen != 0xffffffff {
 			n, err := c.Read(reply)
 			if os.IsTimeout(err) {
+				timeouts.record(base, seen)
 				break
 			}
 			if err != nil || n != size {
@@ -210,6 +281,9 @@ func benchmarkTunnel(b *testing.B, p wintunPair, size int) {
 			}
 			id := binary.LittleEndian.Uint64(reply)
 			if id < base {
+				if !timeouts.recover(id) {
+					b.Fatalf("duplicate echo sequence %d", id)
+				}
 				continue
 			}
 			if id >= total || seen&(1<<(id-base)) != 0 {
@@ -221,8 +295,38 @@ func benchmarkTunnel(b *testing.B, p wintunPair, size int) {
 		}
 	}
 	cpu = processTime(b) - cpu
+	// b.Loop has stopped the timer. Give the final burst the same chance
+	// to deliver late replies as earlier bursts, without inflating goodput.
+	if len(timeouts.missing) > 0 {
+		checkWindows(b, c.SetReadDeadline(time.Now().Add(deadline)))
+		for len(timeouts.missing) > 0 {
+			n, err := c.Read(reply)
+			if os.IsTimeout(err) {
+				break
+			}
+			if err != nil || n != size {
+				b.Fatalf("UDP drain read %d: %v", n, err)
+			}
+			if id := binary.LittleEndian.Uint64(reply); !timeouts.recover(id) {
+				b.Fatalf("invalid late echo sequence %d", id)
+			}
+		}
+	}
+	server := finish()
+	server.read -= uint64(len(echoWarmup))
+	server.written -= uint64(len(echoWarmup))
+	b.ReportMetric(float64(total), "sent")
+	b.ReportMetric(float64(server.read), "server-read")
+	b.ReportMetric(float64(server.written), "server-written")
+	b.ReportMetric(float64(received), "on-time")
+	b.ReportMetric(float64(timeouts.bursts), "timeouts")
+	b.ReportMetric(float64(timeouts.late), "late")
+	b.ReportMetric(float64(len(timeouts.missing)), "missing")
+	for id := range timeouts.missing {
+		b.Logf("missing echo sequence %d", id)
+	}
 	if received == 0 {
-		b.Fatal("no UDP replies")
+		b.Fatalf("no on-time UDP replies: sent=%d server=%+v late=%d missing=%d", total, server, timeouts.late, len(timeouts.missing))
 	}
 	samples = samples[:min(received, uint64(len(samples)))]
 	slices.Sort(samples)
@@ -231,7 +335,7 @@ func benchmarkTunnel(b *testing.B, p wintunPair, size int) {
 	}
 	b.ReportMetric(float64(received)/b.Elapsed().Seconds(), "echoes/s")
 	b.ReportMetric(float64(received)*float64(size)*8/1e6/b.Elapsed().Seconds(), "Mbit/s")
-	b.ReportMetric(100*float64(total-received)/float64(total), "loss-%")
+	b.ReportMetric(100*float64(len(timeouts.missing))/float64(total), "loss-%")
 	b.ReportMetric(float64(processWorkingSet(b))/(1<<20), "working-set-MiB")
 	b.ReportMetric(100*cpu.Seconds()/b.Elapsed().Seconds(), "process-CPU-%")
 }

@@ -1,0 +1,244 @@
+//go:build wintun_integration
+
+// SPDX-License-Identifier: MIT
+
+package device
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/wireguild/wireguard-go/conn"
+)
+
+// Use only APIs available on the pre-batching baseline.
+func BenchmarkWintunLoad(b *testing.B) {
+	p := newWintunPair(b, defaultWintun(b), conn.NewDefaultBind())
+	verifyEcho(b, p.echo(b, false))
+	// Fresh ports isolate late UDP packets and avoid TCP TIME_WAIT conflicts.
+	port := uint16(31000)
+	for _, network := range []string{"udp", "tcp"} {
+		sizes := []int{64, 1300}
+		if network == "tcp" {
+			sizes = []int{32 << 10}
+		}
+		for _, direction := range []string{"send", "receive", "duplex"} {
+			for _, streams := range []int{1, 4} {
+				for _, size := range sizes {
+					name := fmt.Sprintf("%s/%s/streams=%d/bytes=%d", network, direction, streams, size)
+					b.Run(name, func(b *testing.B) {
+						var flows []*loadFlow
+						for range streams {
+							client, server := loadSockets(b, p, network, port)
+							port++
+							if direction != "receive" {
+								flows = append(flows, &loadFlow{src: client, dst: server, tx: true})
+							}
+							if direction != "send" {
+								flows = append(flows, &loadFlow{src: server, dst: client})
+							}
+						}
+						runWintunLoad(b, flows, size, network == "tcp")
+					})
+				}
+			}
+		}
+	}
+}
+
+func loadSockets(b *testing.B, p wintunPair, network string, port uint16) (net.Conn, net.Conn) {
+	b.Helper()
+	local := net.ParseIP("192.0.2.1")
+	addr := netip.AddrPortFrom(netip.MustParseAddr("192.0.2.2"), port)
+	var client, server net.Conn
+	var err error
+	if network == "udp" {
+		client, err = net.DialUDP("udp4", &net.UDPAddr{IP: local}, net.UDPAddrFromAddrPort(addr))
+		checkWindows(b, err)
+		b.Cleanup(func() { client.Close() })
+		from := client.LocalAddr().(*net.UDPAddr).AddrPort()
+		server, err = p.stack.DialUDPAddrPort(addr, netip.AddrPortFrom(from.Addr().Unmap(), from.Port()))
+		checkWindows(b, err)
+	} else {
+		listener, err := p.stack.ListenTCPAddrPort(addr)
+		checkWindows(b, err)
+		defer listener.Close()
+		d := net.Dialer{LocalAddr: &net.TCPAddr{IP: local}, Timeout: 10 * time.Second}
+		client, err = d.Dial("tcp4", addr.String())
+		checkWindows(b, err)
+		b.Cleanup(func() { client.Close() })
+		timer := time.AfterFunc(10*time.Second, func() { listener.Close() })
+		defer timer.Stop()
+		server, err = listener.Accept()
+		checkWindows(b, err)
+	}
+	b.Cleanup(func() { server.Close() })
+
+	// Establish Windows firewall state for inbound UDP and warm up both paths.
+	for _, c := range []net.Conn{client, server} {
+		checkWindows(b, c.SetDeadline(time.Now().Add(10*time.Second)))
+	}
+	for _, pair := range [][2]net.Conn{{client, server}, {server, client}} {
+		_, err := pair[0].Write([]byte{1})
+		checkWindows(b, err)
+		var buf [1]byte
+		_, err = io.ReadFull(pair[1], buf[:])
+		checkWindows(b, err)
+		if buf[0] != 1 {
+			b.Fatal("invalid warmup byte")
+		}
+	}
+	checkWindows(b, client.SetDeadline(time.Time{}))
+	checkWindows(b, server.SetDeadline(time.Time{}))
+	return client, server
+}
+
+type loadFlow struct {
+	src, dst            net.Conn
+	tx                  bool // relative to the Windows host
+	issued              atomic.Uint64
+	measured, delivered uint64 // receiver only, read after drain
+}
+
+func (f *loadFlow) send(stop *atomic.Bool, packet []byte, tcp bool) error {
+	for !stop.Load() {
+		id := f.issued.Add(1)
+		binary.LittleEndian.PutUint64(packet, id)
+		binary.LittleEndian.PutUint64(packet[8:], ^id)
+		n, err := f.src.Write(packet)
+		if err != nil {
+			return err
+		}
+		if n != len(packet) {
+			return io.ErrShortWrite
+		}
+	}
+	if tcp {
+		return f.src.(interface{ CloseWrite() error }).CloseWrite()
+	}
+	// Include late arrivals in delivery accounting only. Allow loss without
+	// ever making the sender wait for a missing datagram.
+	return f.dst.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+}
+
+func (f *loadFlow) receive(stop *atomic.Bool, want []byte, tcp bool) error {
+	buf := make([]byte, len(want)+1)
+	var seen []uint64
+	for {
+		var n int
+		var err error
+		if tcp {
+			n, err = io.ReadFull(f.dst, buf[:len(want)])
+		} else {
+			n, err = f.dst.Read(buf)
+		}
+		if err != nil {
+			if tcp && err == io.EOF && stop.Load() {
+				return nil
+			}
+			if e, ok := err.(net.Error); !tcp && ok && e.Timeout() && stop.Load() {
+				return nil
+			}
+			return err
+		}
+		if n != len(want) || !bytes.Equal(buf[16:n], want[16:]) {
+			return fmt.Errorf("invalid payload of %d bytes", n)
+		}
+		id := binary.LittleEndian.Uint64(buf)
+		if id == 0 || id > f.issued.Load() || binary.LittleEndian.Uint64(buf[8:]) != ^id {
+			return fmt.Errorf("invalid sequence %d", id)
+		}
+		if tcp {
+			if id != f.delivered+1 {
+				return fmt.Errorf("TCP sequence %d after %d", id, f.delivered)
+			}
+		} else {
+			// A bit per sequence number permits reordering but rejects duplicates.
+			for uint64(len(seen)) <= id/64 {
+				seen = append(seen, 0)
+			}
+			mask := uint64(1) << (id % 64)
+			if seen[id/64]&mask != 0 {
+				return fmt.Errorf("duplicate UDP sequence %d", id)
+			}
+			seen[id/64] |= mask
+		}
+		f.delivered++
+		if !stop.Load() {
+			f.measured++
+		}
+	}
+}
+
+func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool) {
+	var stop atomic.Bool
+	start := make(chan struct{})
+	done := make(chan error, 2*len(flows))
+	for i, f := range flows {
+		want := bytes.Repeat([]byte{byte(i + 1)}, size)
+		packet := bytes.Clone(want)
+		go func() { <-start; done <- f.receive(&stop, want, tcp) }()
+		go func() { <-start; done <- f.send(&stop, packet, tcp) }()
+	}
+
+	// Each benchmark iteration is a time slice. Workers run continuously
+	// across iterations, with no synchronization between streams or packets.
+	b.ReportAllocs()
+	cpu := processTime(b)
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	first := true
+	for b.Loop() {
+		if first {
+			close(start)
+			first = false
+		}
+		select {
+		case err := <-done:
+			stop.Store(true)
+			b.Fatalf("load worker stopped early: %v", err)
+		case <-tick.C:
+		}
+	}
+	stop.Store(true)
+	cpu = processTime(b) - cpu
+	timeout := time.NewTimer(10 * time.Second)
+	defer timeout.Stop()
+	for range 2 * len(flows) {
+		select {
+		case err := <-done:
+			checkWindows(b, err)
+		case <-timeout.C:
+			b.Fatal("load workers did not drain within 10s")
+		}
+	}
+
+	var sent, delivered, tx, rx uint64
+	for i, f := range flows {
+		n := f.issued.Load()
+		if f.measured == 0 || (tcp && n != f.delivered) {
+			b.Fatalf("stream %d: sent %d, received %d during load, %d including drain", i, n, f.measured, f.delivered)
+		}
+		sent += n
+		delivered += f.delivered
+		if f.tx {
+			tx += f.measured
+		} else {
+			rx += f.measured
+		}
+	}
+	rate := float64(size) * 8 / 1e6 / b.Elapsed().Seconds()
+	b.ReportMetric(float64(tx+rx)*rate, "Mbit/s")
+	b.ReportMetric(float64(tx)*rate, "tx-Mbit/s")
+	b.ReportMetric(float64(rx)*rate, "rx-Mbit/s")
+	b.ReportMetric(100*float64(sent-delivered)/float64(sent), "loss-%")
+	b.ReportMetric(float64(processWorkingSet(b))/(1<<20), "working-set-MiB")
+	b.ReportMetric(100*cpu.Seconds()/b.Elapsed().Seconds(), "process-CPU-%")
+}

@@ -16,7 +16,7 @@ concurrency:
 jobs:
   driver:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -51,11 +51,11 @@ jobs:
           ./tun.test.exe '-test.run' '^TestWintun' '-test.v' '-test.timeout=3m'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./device.test.exe '-test.run' '^TestWintun' '-test.v' '-test.timeout=3m'
-      - name: Check out the pre-batching baseline
+      - name: Check out master for comparison
         if: github.event_name != 'pull_request'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: 41497f025187937a10a0d23bd1a848737403ece1
+          ref: master
           path: baseline
           persist-credentials: false
       - name: Compare stock and configured tunnels on the same runner
@@ -63,11 +63,21 @@ jobs:
         env:
           GOWORK: 'off'
         run: |
-          Copy-Item device/wintun_integration_windows_test.go baseline/device/
+          Copy-Item device/wintun_integration_windows_test.go,device/wintun_load* baseline/device/
           go test -C baseline -c -tags=wintun_integration -o ../before.exe ./device
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./before.exe '-test.run' '^$' '-test.bench' '^BenchmarkWintunBaseline$' '-test.benchmem' '-test.benchtime=2s' '-test.count=3'
+          Remove-Item Env:GOWORK
+          go -C baseline work init . ../bindings
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./device.test.exe '-test.run' '^$' '-test.bench' '^BenchmarkWintun' '-test.benchmem' '-test.benchtime=2s' '-test.count=3' '-test.timeout=15m'
+          go test -C baseline -c -tags=wintun_integration -o ../bindings-only.exe ./device
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          go test -run '^$' -bench '^BenchmarkWinRingLoopback$' -benchmem -count=3 ./conn
+          python -X utf8 .github/wintun_bench.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go test -run '^$' -bench '^BenchmarkWinRingLoopback$' -benchmem -benchtime=3s -count=5 ./conn
+      - name: Save CPU profiles and raw measurements
+        if: always() && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: wintun-measurements
+          path: measurements/
+          retention-days: 14
