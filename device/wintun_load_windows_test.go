@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,23 +35,63 @@ func BenchmarkWintunLoad(b *testing.B) {
 				for _, size := range sizes {
 					name := fmt.Sprintf("%s/%s/streams=%d/bytes=%d", network, direction, streams, size)
 					b.Run(name, func(b *testing.B) {
-						var flows []*loadFlow
-						for range streams {
-							client, server := loadSockets(b, p, network, port)
-							port++
-							if direction != "receive" {
-								flows = append(flows, &loadFlow{src: client, dst: server, tx: true})
-							}
-							if direction != "send" {
-								flows = append(flows, &loadFlow{src: server, dst: client})
-							}
-						}
-						runWintunLoad(b, flows, size, network == "tcp")
+						runWintunCase(b, p, &port, network, direction, streams, size, 0)
 					})
 				}
 			}
 		}
 	}
+}
+
+// BenchmarkWintunUDP controls the offered aggregate payload rate. A target
+// above the capacity of the senders will show up as a lower offered-Mbit/s.
+func BenchmarkWintunUDP(b *testing.B) {
+	p := newWintunPair(b, defaultWintun(b), conn.NewDefaultBind())
+	verifyEcho(b, p.echo(b, false))
+	port := uint16(31000)
+	for _, streams := range []int{1, 4} {
+		for _, size := range []int{64, 1300} {
+			for _, mbps := range []int{10, 50, 100, 250, 500, 1000} {
+				name := fmt.Sprintf("duplex/streams=%d/bytes=%d/mbps=%d", streams, size, mbps)
+				b.Run(name, func(b *testing.B) {
+					runWintunDuplex(b, p, &port, streams, size, mbps)
+				})
+			}
+		}
+	}
+}
+
+func runWintunDuplex(b *testing.B, p wintunPair, port *uint16, streams, size, mbps int) {
+	runWintunCase(b, p, port, "udp", "duplex", streams, size, mbps)
+}
+
+func runWintunCase(b *testing.B, p wintunPair, port *uint16, network, direction string, streams, size, mbps int) {
+	var flows []*loadFlow
+	for range streams {
+		client, server := loadSockets(b, p, network, *port)
+		(*port)++
+		if direction != "receive" {
+			flows = append(flows, &loadFlow{src: client, dst: server, tx: true})
+		}
+		if direction != "send" {
+			flows = append(flows, &loadFlow{src: server, dst: client})
+		}
+	}
+	// Arm the diagnostic peer only after the socket warmups. Its link
+	// notification counts all outbound packets, including unrelated traffic.
+	if remote, ok := p.remote.tun.device.(stageTun); ok {
+		probe := remote.Device.(interface{ ObserveOutbound() func() (uint64, int) })
+		finish := probe.ObserveOutbound()
+		defer func() {
+			admitted, queued := finish()
+			b.ReportMetric(float64(admitted), "rx-admitted")
+			b.ReportMetric(float64(queued), "rx-queued")
+			if b.Failed() {
+				b.Logf("gVisor outbound: admitted=%d queued=%d", admitted, queued)
+			}
+		}()
+	}
+	runWintunLoad(b, flows, size, network == "tcp", mbps)
 }
 
 func loadSockets(b *testing.B, p wintunPair, network string, port uint16) (net.Conn, net.Conn) {
@@ -101,14 +142,26 @@ func loadSockets(b *testing.B, p wintunPair, network string, port uint16) (net.C
 }
 
 type loadFlow struct {
-	src, dst            net.Conn
-	tx                  bool // relative to the Windows host
-	issued              atomic.Uint64
-	measured, delivered uint64 // receiver only, read after drain
+	src, dst                 net.Conn
+	tx                       bool // relative to the Windows host
+	issued                   atomic.Uint64
+	firstRead, firstDelivery time.Time
+	firstID                  uint64
+	measured, delivered      uint64 // receiver only, read after drain
 }
 
-func (f *loadFlow) send(stop *atomic.Bool, packet []byte, tcp bool) error {
+func (f *loadFlow) send(stop *atomic.Bool, packet []byte, tcp bool, epoch time.Time, pace udpPacer) error {
+	var credit int64
 	for !stop.Load() {
+		if pace.mbps != 0 {
+			if credit == 0 {
+				var wait time.Duration
+				credit, wait = pace.grant(time.Since(epoch))
+				time.Sleep(wait)
+				continue
+			}
+			credit--
+		}
 		id := f.issued.Add(1)
 		binary.LittleEndian.PutUint64(packet, id)
 		binary.LittleEndian.PutUint64(packet[8:], ^id)
@@ -128,9 +181,11 @@ func (f *loadFlow) send(stop *atomic.Bool, packet []byte, tcp bool) error {
 	return f.dst.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 }
 
-func (f *loadFlow) receive(stop *atomic.Bool, want []byte, tcp bool) error {
+func (f *loadFlow) receive(stop *atomic.Bool, want []byte, tcp bool, ready *sync.WaitGroup) error {
 	buf := make([]byte, len(want)+1)
 	var seen []uint64
+	f.firstRead = time.Now()
+	ready.Done()
 	for {
 		var n int
 		var err error
@@ -170,6 +225,10 @@ func (f *loadFlow) receive(stop *atomic.Bool, want []byte, tcp bool) error {
 			}
 			seen[id/64] |= mask
 		}
+		if f.delivered == 0 {
+			f.firstID = id
+			f.firstDelivery = time.Now()
+		}
 		f.delivered++
 		if !stop.Load() {
 			f.measured++
@@ -177,16 +236,23 @@ func (f *loadFlow) receive(stop *atomic.Bool, want []byte, tcp bool) error {
 	}
 }
 
-func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool) {
+func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool, mbps int) {
 	var stop atomic.Bool
+	var epoch time.Time
+	var ready sync.WaitGroup
+	ready.Add(len(flows))
 	start := make(chan struct{})
 	done := make(chan error, 2*len(flows))
 	for i, f := range flows {
 		want := bytes.Repeat([]byte{byte(i + 1)}, size)
 		packet := bytes.Clone(want)
-		go func() { <-start; done <- f.receive(&stop, want, tcp) }()
-		go func() { <-start; done <- f.send(&stop, packet, tcp) }()
+		pace := newUDPPacer(mbps, size, len(flows), i)
+		go func() { done <- f.receive(&stop, want, tcp, &ready) }()
+		go func() { <-start; done <- f.send(&stop, packet, tcp, epoch, pace) }()
 	}
+
+	// Let all readers reach their first read before any sender can flood the tunnel.
+	ready.Wait()
 
 	// Each benchmark iteration is a time slice. Workers run continuously
 	// across iterations, with no synchronization between streams or packets.
@@ -197,6 +263,7 @@ func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool) {
 	first := true
 	for b.Loop() {
 		if first {
+			epoch = time.Now()
 			close(start)
 			first = false
 		}
@@ -220,26 +287,52 @@ func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool) {
 		}
 	}
 
-	var sent, delivered, tx, rx uint64
-	for i, f := range flows {
+	var sent, delivered, tx, rx, txSent, txDelivered uint64
+	failed := false
+	for _, f := range flows {
 		n := f.issued.Load()
 		if f.measured == 0 || (tcp && n != f.delivered) {
-			b.Fatalf("stream %d: sent %d, received %d during load, %d including drain", i, n, f.measured, f.delivered)
+			failed = true
 		}
 		sent += n
 		delivered += f.delivered
 		if f.tx {
 			tx += f.measured
+			txSent += n
+			txDelivered += f.delivered
 		} else {
 			rx += f.measured
 		}
+	}
+	if failed {
+		for i, f := range flows {
+			direction := "rx"
+			if f.tx {
+				direction = "tx"
+			}
+			first := "none"
+			if f.delivered > 0 {
+				first = fmt.Sprintf("id %d at %v", f.firstID, f.firstDelivery.Sub(epoch))
+			}
+			b.Logf("flow %d %s: sent %d, received %d during load, %d including drain, reader ready at %v, first delivery %s", i, direction, f.issued.Load(), f.measured, f.delivered, f.firstRead.Sub(epoch), first)
+		}
+		b.Errorf("zero delivery during %v load or incomplete TCP drain", b.Elapsed())
 	}
 	rate := float64(size) * 8 / 1e6 / b.Elapsed().Seconds()
 	b.ReportMetric(float64(tx+rx)*rate, "Mbit/s")
 	b.ReportMetric(float64(tx)*rate, "tx-Mbit/s")
 	b.ReportMetric(float64(rx)*rate, "rx-Mbit/s")
 	if !tcp {
+		if mbps != 0 {
+			b.ReportMetric(float64(mbps), "target-Mbit/s")
+		}
+		b.ReportMetric(float64(sent)*rate, "offered-Mbit/s")
 		b.ReportMetric(float64(sent), "sent")
+		b.ReportMetric(float64(delivered), "delivered")
+		b.ReportMetric(float64(txSent), "tx-sent")
+		b.ReportMetric(float64(sent-txSent), "rx-sent")
+		b.ReportMetric(float64(txDelivered), "tx-delivered")
+		b.ReportMetric(float64(delivered-txDelivered), "rx-delivered")
 		b.ReportMetric(float64(delivered-tx-rx), "late")
 		b.ReportMetric(float64(sent-delivered), "missing")
 		b.ReportMetric(100*float64(sent-delivered)/float64(sent), "loss-%")

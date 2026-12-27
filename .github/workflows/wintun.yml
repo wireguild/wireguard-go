@@ -16,7 +16,7 @@ concurrency:
 jobs:
   driver:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -43,6 +43,8 @@ jobs:
         run: |
           go work init . ./bindings
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go test -tags=wintun_integration ./.github/wintunbench ./tun/netstack
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           go test -race -count=1 -timeout=3m ./tun ./conn
       - name: Exercise Wintun and encrypted IPv4 and IPv6 traffic
         id: integration
@@ -64,7 +66,8 @@ jobs:
         env:
           GOWORK: 'off'
         run: |
-          Copy-Item device/wintun_integration_windows_test.go,device/wintun_load* baseline/device/
+          Copy-Item device/wintun_integration_windows_test.go,device/wintun_load*,device/wintun_stage* baseline/device/
+          Copy-Item tun/netstack/wintun_probe.go baseline/tun/netstack/
           go test -C baseline -c -tags=wintun_integration -o ../before.exe ./device
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # Keep parent workspace discovery disabled until baseline/go.work exists.
@@ -73,9 +76,10 @@ jobs:
           Remove-Item Env:GOWORK
           go test -C baseline -c -tags=wintun_integration -o ../bindings-only.exe ./device
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -X utf8 .github/wintun_bench.py
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          go test -run '^$' -bench '^BenchmarkWinRingLoopback$' -benchmem -benchtime=3s -count=5 ./conn
+          go run ./.github/wintunbench
+      - name: Measure RIO independently of tunnel benchmark failures
+        if: ${{ !cancelled() && steps.integration.outcome == 'success' && github.event_name != 'pull_request' }}
+        run: go test -run '^$' -bench '^BenchmarkWinRingLoopback$' -benchmem -benchtime=3s -count=5 ./conn
       - name: Check Wintun reopen and shutdown in a separate process
         if: ${{ !cancelled() && steps.integration.outcome == 'success' }}
         run: ./tun.test.exe '-test.run' '^TestWintunReopenAndShutdown$' '-test.v' '-test.timeout=3m'

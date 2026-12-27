@@ -48,6 +48,11 @@ func defaultWintun(tb testing.TB) tun.Device {
 
 func newWintunPair(tb testing.TB, nic tun.Device, bind conn.Bind) wintunPair {
 	tb.Helper()
+	return newWintunPairWithRemote(tb, nic, bind, nil)
+}
+
+func newWintunPairWithRemote(tb testing.TB, nic tun.Device, bind conn.Bind, wrap func(tun.Device, conn.Bind) (tun.Device, conn.Bind)) wintunPair {
+	tb.Helper()
 	local := NewDevice(nic, bind, NewLogger(LogLevelError, "local: "))
 	tb.Cleanup(local.Close)
 	name, err := nic.Name()
@@ -73,7 +78,11 @@ foreach ($ip in '192.0.2.1', '2001:db8:fe::1') {
 	}
 	dev, stack, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("2001:db8:fe::2")}, nil, 1420)
 	checkWindows(tb, err)
-	remote := NewDevice(dev, conn.NewStdNetBind(), NewLogger(LogLevelError, "remote: "))
+	remoteBind := conn.NewStdNetBind()
+	if wrap != nil {
+		dev, remoteBind = wrap(dev, remoteBind)
+	}
+	remote := NewDevice(dev, remoteBind, NewLogger(LogLevelError, "remote: "))
 	tb.Cleanup(remote.Close)
 	configs, endpoints := genConfigs(tb)
 	pair := [2]*Device{local, remote}

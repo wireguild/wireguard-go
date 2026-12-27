@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"testing"
 	"time"
 	"unsafe"
@@ -42,7 +43,7 @@ func TestWintunReopenAndShutdown(t *testing.T) {
 		}
 		if nic.LUID() == 0 || nic.LUID() != owner.LUID() {
 			nic.Close()
-			t.Fatal("opened wrong adapter")
+			t.Fatalf("cycle %d: opened wrong adapter", i)
 		}
 		done := make(chan error, 1)
 		go func() {
@@ -59,32 +60,45 @@ func TestWintunReopenAndShutdown(t *testing.T) {
 			nic.readMu.Unlock()
 			if time.Now().After(deadline) {
 				nic.Close()
-				t.Fatal("reader not running")
+				t.Fatalf("cycle %d: reader not running", i)
 			}
 			time.Sleep(time.Millisecond)
 		}
-		if err := nic.Close(); err != nil {
-			t.Fatal(err)
+		// Close itself waits for readMu, so start the timeout before Close.
+		closed := make(chan error, 1)
+		go func() { closed <- nic.Close() }()
+		timeout := time.After(3 * time.Second)
+		select {
+		case err := <-closed:
+			if err != nil {
+				t.Fatalf("cycle %d: close: %v", i, err)
+			}
+		case <-timeout:
+			t.Fatalf("cycle %d: close still blocked", i)
 		}
 		select {
 		case err := <-done:
 			if !errors.Is(err, os.ErrClosed) {
-				t.Fatalf("read at shutdown: %v", err)
+				t.Fatalf("cycle %d: read at shutdown: %v", i, err)
 			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("reader still blocked")
+		case <-timeout:
+			t.Fatalf("cycle %d: reader still blocked", i)
 		}
 		if err := nic.Close(); err != nil {
-			t.Fatal(err)
+			t.Fatalf("cycle %d: second close: %v", i, err)
 		}
 	}
 
 	// Count the whole process after the reader and MTU monitor have exited.
 	// Keep the samples in memory so logging cannot affect the next count.
-	var counts [10]uint32
+	// Go may open several handles per OS thread on Windows. Track thread
+	// counts for diagnosis only, without subtracting from measured growth.
+	var counts [100]uint32
+	var threads [len(counts)]int
 	for i := range counts {
-		reopen(i)
+		reopen(i + 1)
 		counts[i] = processHandles(t)
+		threads[i], _ = runtime.ThreadCreateProfile(nil)
 	}
 	before, after := counts[1], counts[len(counts)-1]
 	// Keep the original allowance after two warmup cycles. Give transient
@@ -94,17 +108,13 @@ func TestWintunReopenAndShutdown(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		after = processHandles(t)
 	}
-	if after > before+4 {
-		// Record a second window to distinguish a plateau from continued
-		// growth. A failure in the first window still fails the test.
-		var extra [8]uint32
-		for i := range extra {
-			reopen(len(counts) + i)
-			extra[i] = processHandles(t)
-		}
-		t.Fatalf("handle growth after warmup: %d -> %d, counts=%v, additional cycles=%v", before, after, counts, extra)
+	for i := 0; i < len(counts); i += 10 {
+		t.Logf("cycles %d-%d: handles=%v Go threads=%v", i+1, i+10, counts[i:i+10], threads[i:i+10])
 	}
-	t.Logf("process handles after each close: %v, final=%d", counts, after)
+	if after > before+4 {
+		t.Fatalf("handle growth after warmup: %d -> %d", before, after)
+	}
+	t.Logf("handles after warmup=%d final=%d", before, after)
 }
 
 func TestWintunWindowsMTU(t *testing.T) {

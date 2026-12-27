@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: MIT
+
+// Command wintunbench runs the Windows test binaries from the repository root.
+package main
+
+import (
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+type metrics map[string]float64
+type results map[string][]metrics
+type round map[string]results
+type runner struct {
+	dir      string
+	summary  io.Writer
+	failures []string
+}
+
+var builds = map[string]string{"master": "before.exe", "bindings": "bindings-only.exe", "branch": "device.test.exe"}
+var row = regexp.MustCompile(`^(BenchmarkWintun\S+)-\d+\s+\d+\s+(.+)$`)
+
+func parse(output string) (results, error) {
+	rows := results{}
+	for line := range strings.SplitSeq(output, "\n") {
+		match := row.FindStringSubmatch(strings.TrimSpace(line))
+		if match == nil {
+			continue
+		}
+		f := strings.Fields(match[2])
+		if len(f)%2 != 0 {
+			return rows, fmt.Errorf("incomplete metrics for %s", match[1])
+		}
+		m := metrics{}
+		for i := 0; i < len(f); i += 2 {
+			v, err := strconv.ParseFloat(f[i], 64)
+			if err != nil {
+				return rows, err
+			}
+			m[f[i+1]] = v
+		}
+		if m["echoes/s"] > 0 {
+			m["CPU-us/echo"] = 10000 * m["process-CPU-%"] / m["echoes/s"]
+		}
+		rows[match[1]] = append(rows[match[1]], m)
+	}
+	return rows, nil
+}
+
+func (r *runner) fail(label string, err error) {
+	msg := fmt.Sprintf("%s — %v", label, err)
+	fmt.Println("::error::" + msg)
+	r.failures = append(r.failures, msg)
+}
+
+func (r *runner) save(path string, data []byte) {
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		r.fail(path, err)
+	}
+}
+
+// A failed Go subbenchmark suppresses its own metrics, but successful
+// siblings remain useful. Keep them and defer the job failure until the end.
+func (r *runner) collect(label string, output []byte, runErr error, expected, count int) results {
+	r.save(filepath.Join(r.dir, label+".txt"), output)
+	if runErr != nil {
+		r.fail(label, runErr)
+	}
+	rows, err := parse(string(output))
+	if err != nil {
+		r.fail(label, err)
+	}
+	if len(rows) != expected {
+		r.fail(label, fmt.Errorf("got %d of %d cases", len(rows), expected))
+	}
+	for name, samples := range rows {
+		if len(samples) != count {
+			r.fail(label, fmt.Errorf("%s has %d of %d samples", name, len(samples), count))
+		}
+	}
+	return rows
+}
+
+func (r *runner) run(build, pattern, label string, seconds, expected, count int, profile bool) results {
+	label += "-" + build
+	fmt.Println("::group::" + label)
+	defer fmt.Println("::endgroup::")
+	path := filepath.Join(r.dir, label)
+	exe, err := filepath.Abs(builds[build])
+	if err != nil {
+		r.fail(label, err)
+		return nil
+	}
+	args := []string{"-test.run=^$", "-test.bench=" + pattern, "-test.benchmem", fmt.Sprintf("-test.benchtime=%ds", seconds), fmt.Sprintf("-test.count=%d", count), "-test.timeout=15m"}
+	if profile {
+		args = append(args, "-test.cpuprofile="+path+".pprof")
+	}
+	out, err := exec.Command(exe, args...).CombinedOutput()
+	os.Stdout.Write(out)
+	rows := r.collect(label, out, err, expected, count)
+	if profile && err == nil {
+		top, err := exec.Command("go", "tool", "pprof", "-top", "-nodecount=25", exe, path+".pprof").CombinedOutput()
+		os.Stdout.Write(top)
+		r.save(path+".top", top)
+		if err != nil {
+			r.fail(label, err)
+		}
+	}
+	return rows
+}
+
+func median(v []float64) float64 {
+	v = slices.Clone(v)
+	slices.Sort(v)
+	return (v[len(v)/2] + v[(len(v)-1)/2]) / 2
+}
+
+func (r *runner) compare(title string, rounds []round) {
+	fmt.Fprintf(r.summary, "### %s\n\n", title)
+	var names []string
+	for _, group := range rounds {
+		for _, rows := range group {
+			for name := range rows {
+				names = append(names, name)
+			}
+		}
+	}
+	slices.Sort(names)
+	for _, name := range slices.Compact(names) {
+		var paired []round
+		for _, group := range rounds {
+			complete := true
+			for _, rows := range group {
+				if len(rows[name]) != 1 {
+					complete = false
+				}
+			}
+			if complete {
+				paired = append(paired, group)
+			}
+		}
+		fmt.Fprintf(r.summary, "**%s** (%d/%d complete rounds)\n\n", name, len(paired), len(rounds))
+		if len(paired) != len(rounds) {
+			r.fail(name, fmt.Errorf("incomplete comparison"))
+		}
+		if len(paired) == 0 {
+			continue
+		}
+		for _, build := range []string{"master", "bindings", "branch"} {
+			if _, ok := paired[0][build]; !ok {
+				continue
+			}
+			var parts []string
+			keys := []string{"offered-Mbit/s", "Mbit/s", "process-CPU-%", "CPU-us/echo", "p99-us", "loss-%", "late", "ring-drops"}
+			for _, key := range keys {
+				var values, changes []float64
+				for _, group := range paired {
+					v, ok := group[build][name][0][key]
+					if !ok {
+						continue
+					}
+					values = append(values, v)
+					if base := group["master"][name]; build != "master" && len(base) == 1 && base[0][key] > 0 {
+						changes = append(changes, 100*(v/base[0][key]-1))
+					}
+				}
+				if len(values) != len(paired) {
+					continue
+				}
+				part := fmt.Sprintf("%.4g %s", median(values), key)
+				if key == "loss-%" {
+					part += fmt.Sprintf(" (max %.4g%%)", slices.Max(values))
+				} else if len(changes) == len(values) && key != "late" {
+					part += fmt.Sprintf(" (%+.1f%% paired)", median(changes))
+				}
+				parts = append(parts, part)
+			}
+			fmt.Fprintf(r.summary, "- %s — %s\n", build, strings.Join(parts, ", "))
+			if strings.HasPrefix(name, "BenchmarkWintunStages/") {
+				m := paired[0][build][name][0]
+				fmt.Fprintf(r.summary, "  - gVisor outbound queue admitted %.0f of %.0f RX sends, %.0f still queued\n", m["rx-admitted"], m["rx-sent"], m["rx-queued"])
+				for _, dir := range []string{"tx", "rx"} {
+					var path []string
+					for _, stage := range []string{"sent", "tun-read", "bind-send", "bind-recv", "tun-write", "delivered"} {
+						n, ok := m[dir+"-"+stage]
+						if !ok {
+							r.fail(name, fmt.Errorf("missing %s-%s", dir, stage))
+							break
+						}
+						path = append(path, fmt.Sprintf("%.0f", n))
+					}
+					fmt.Fprintf(r.summary, "  - %s %s\n", dir, strings.Join(path, " → "))
+				}
+				if drops, ok := m["rx-ring-drops"]; ok {
+					fmt.Fprintf(r.summary, "  - %.0f Wintun send ring drops\n", drops)
+				}
+			}
+		}
+		fmt.Fprintln(r.summary)
+	}
+}
+
+func (r *runner) suite(title, label, pattern string, orders [][]string, seconds, expected int) {
+	var rounds []round
+	for i, order := range orders {
+		group := round{}
+		for _, build := range order {
+			group[build] = r.run(build, pattern, fmt.Sprintf("%s-%d", label, i), seconds, expected, 1, false)
+		}
+		rounds = append(rounds, group)
+	}
+	r.compare(title, rounds)
+}
+
+func (r *runner) replay() {
+	rows := r.run("branch", "^BenchmarkWintunBatch$/^batch=16$/^ringMiB=8$/^spin=5µs$/^bytes=1300$", "replay", 8, 1, 6, false)
+	for name, samples := range rows {
+		if len(samples) != 6 {
+			continue
+		}
+		var parts []string
+		for _, key := range []string{"sent", "server-read", "server-written", "on-time", "timeouts", "late", "missing", "ring-drops"} {
+			var sum float64
+			for _, m := range samples {
+				n, ok := m[key]
+				if !ok {
+					r.fail(name, fmt.Errorf("missing %s", key))
+					return
+				}
+				sum += n
+			}
+			parts = append(parts, fmt.Sprintf("%.0f %s", sum, key))
+		}
+		fmt.Fprint(r.summary, "### UDP replay with batch 16 and 5 µs spin\n\n", strings.Join(parts, ", "), "\n\n")
+	}
+}
+
+func main() {
+	master, err := exec.Command("git", "-C", "baseline", "rev-parse", "HEAD").Output()
+	if err != nil {
+		log.Fatal(err)
+	}
+	f, err := os.OpenFile(os.Getenv("GITHUB_STEP_SUMMARY"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		log.Fatal(err)
+	}
+	r := runner{dir: "measurements", summary: io.MultiWriter(os.Stdout, f)}
+	if err := os.MkdirAll(r.dir, 0755); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Fprintf(r.summary, "Comparing master %s, master with updated bindings and branch %s.\n\n", strings.TrimSpace(string(master)), os.Getenv("GITHUB_SHA"))
+	order := [][]string{{"master", "branch"}, {"branch", "master"}}
+	r.suite("Paced duplex UDP", "paced", "^BenchmarkWintunUDP$", order, 3, 24)
+	fmt.Fprint(r.summary, "Stage counts follow sent → TUN read → bind send → bind receive → TUN write → delivered. Counts include the drain.\n\n")
+	r.suite("UDP path diagnostics", "stages", "^BenchmarkWintunStages$", order[:1], 3, 6)
+	r.suite("Unpaced UDP and TCP", "load", "^BenchmarkWintunLoad$", slices.Repeat(order, 2), 3, 18)
+	r.suite("Duplex UDP by batch size", "batch-load", "^BenchmarkWintunBatchLoad$", [][]string{{"branch"}, {"branch"}}, 3, 20)
+	// Cover all six execution orders to balance run order effects.
+	echo := [][]string{{"master", "bindings", "branch"}, {"master", "branch", "bindings"}, {"bindings", "master", "branch"}, {"bindings", "branch", "master"}, {"branch", "master", "bindings"}, {"branch", "bindings", "master"}}
+	r.suite("Default tunnel", "echo", "^BenchmarkWintunBaseline$", echo, 4, 2)
+	for _, build := range echo[0] {
+		r.run(build, "^BenchmarkWintunBaseline$/^bytes=1300$", "profile", 10, 1, 1, true)
+	}
+	r.replay()
+	r.run("branch", "^BenchmarkWintunBatch$", "matrix", 4, 18, 5, false)
+	if len(r.failures) > 0 {
+		fmt.Fprint(r.summary, "### Failed or incomplete benchmarks\n\n- ", strings.Join(r.failures, "\n- "), "\n")
+	}
+	if err := f.Close(); err != nil {
+		log.Fatal(err)
+	}
+	if len(r.failures) > 0 {
+		os.Exit(1)
+	}
+}
