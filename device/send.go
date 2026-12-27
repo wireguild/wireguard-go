@@ -515,6 +515,10 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 			continue
 		}
 		dataSent := false
+		mask := byte(0xff)
+		if classes != nil && !peer.SendsECN() {
+			mask = 0xfc
+		}
 		elemsContainer.Lock()
 		for _, elem := range elemsContainer.elems {
 			if len(elem.packet) != MessageKeepaliveSize {
@@ -522,7 +526,7 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 			}
 			bufs = append(bufs, elem.packet)
 			if classes != nil {
-				classes = append(classes, elem.trafficClass)
+				classes = append(classes, elem.trafficClass&mask)
 			}
 		}
 

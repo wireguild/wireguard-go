@@ -14,6 +14,20 @@ type trafficClassBind interface {
 	SendWithTrafficClass([][]byte, conn.Endpoint, []byte) error
 }
 
+// SetECNCompatibility selects RFC 6040 compatibility mode for outbound
+// packets to this peer. Enable it when the remote endpoint cannot propagate
+// congestion marks. It leaves inbound ECN processing and DSCP unchanged.
+func (peer *Peer) SetECNCompatibility(enabled bool) {
+	peer.ecnCompatibility.Store(enabled)
+}
+
+// SendsECN reports whether the local configuration copies ECN to outer
+// headers for this peer. WireGuard does not negotiate remote ECN support.
+func (peer *Peer) SendsECN() bool {
+	b := peer.device.trafficBind
+	return b != nil && b.TrafficClassMask()&3 != 0 && !peer.ecnCompatibility.Load()
+}
+
 // The caller has already checked the packet version and minimum length.
 func innerTrafficClass(packet []byte) byte {
 	if packet[0]>>4 == 4 {

@@ -50,7 +50,7 @@ type StdNetBind struct {
 }
 
 func NewStdNetBind() Bind {
-	return newStdNetBind(TrafficClassConfig{})
+	return newStdNetBind(DefaultTrafficClassConfig())
 }
 
 func newStdNetBind(config TrafficClassConfig) *StdNetBind {

@@ -117,10 +117,12 @@ func main() {
 			os.Exit(ExitSetupFailed)
 		}
 	}
-	bind, err := conn.NewStdNetBindWithTrafficClass(conn.TrafficClassConfig{
-		CopyDSCP: os.Getenv("WG_COPY_DSCP") == "1",
-		ECN:      os.Getenv("WG_ECN") == "1",
-	})
+	config := conn.DefaultTrafficClassConfig()
+	config.CopyDSCP = os.Getenv("WG_COPY_DSCP") == "1"
+	if value := os.Getenv("WG_ECN"); value != "" {
+		config.ECN = value == "1"
+	}
+	bind, err := conn.NewStdNetBindWithTrafficClass(config)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(ExitSetupFailed)

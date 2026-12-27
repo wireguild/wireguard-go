@@ -7,12 +7,18 @@ import (
 	"runtime"
 )
 
-// TrafficClassConfig applies to every peer on a bind. Both options default to off.
+// DefaultTrafficClassConfig enables ECN on Linux and leaves DSCP copying off.
+func DefaultTrafficClassConfig() TrafficClassConfig {
+	return TrafficClassConfig{ECN: runtime.GOOS == "linux"}
+}
+
+// TrafficClassConfig selects traffic class handling for a bind.
+// The explicit zero value disables both options.
 type TrafficClassConfig struct {
 	// CopyDSCP exposes the inner packet's six DSCP bits in the outer IP header.
 	CopyDSCP bool
-	// ECN enables RFC 6040 normal mode. Only enable this if all remote
-	// tunnel endpoints support ECN decapsulation. There is no negotiation.
+	// ECN enables RFC 6040 processing. For legacy peers that cannot
+	// decapsulate ECN, use Peer.SetECNCompatibility(true).
 	ECN bool
 }
 

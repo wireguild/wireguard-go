@@ -67,18 +67,16 @@ Use `dev.PeerStats(publicKey)` to read `RxBytes`, `TxBytes` and `LastHandshake` 
 
 ### Linux traffic classification
 
-Both options are off by default and apply to all peers on the device.
+Linux enables [ECN](https://www.rfc-editor.org/rfc/rfc6040#section-4) by default. This applies to the command line, `conn.NewDefaultBind()` and `conn.NewStdNetBind()`. Set `WG_ECN=0` to disable ECN for the whole interface. On other platforms ECN stays off.
 
-- `WG_COPY_DSCP=1` copies the inner packet's DSCP to the outer IP header. This exposes the traffic class to observers along the tunnel path.
-- `WG_ECN=1` enables [RFC 6040](https://www.rfc-editor.org/rfc/rfc6040#section-4) normal mode. Only enable it when all peers support ECN decapsulation. WireGuard does not negotiate this setting.
+WireGuard does not negotiate ECN. An older peer can exchange packets but may ignore congestion marks on the outer header. In Go, call `peer.SetECNCompatibility(true)` for a peer with unknown or missing support. This clears outbound ECN bits for that peer while preserving inbound processing. `peer.SendsECN()` reports the local sending policy only. Set compatibility to false to restore the bind's policy.
 
-Go callers can select the same options independently when creating a bind for `device.NewDevice`.
+DSCP copying remains off by default. `WG_COPY_DSCP=1` exposes the inner traffic class to observers along the tunnel path. To opt in from Go while keeping the platform's ECN default, start with `conn.DefaultTrafficClassConfig()`. An explicit `conn.TrafficClassConfig{}` disables both features.
 
 ```go
-bind, err := conn.NewStdNetBindWithTrafficClass(conn.TrafficClassConfig{
-    CopyDSCP: true,
-    ECN:      true,
-})
+cfg := conn.DefaultTrafficClassConfig()
+cfg.CopyDSCP = true
+bind, err := conn.NewStdNetBindWithTrafficClass(cfg)
 if err != nil {
     return err
 }

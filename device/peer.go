@@ -17,6 +17,7 @@ import (
 
 type Peer struct {
 	isRunning         atomic.Bool
+	ecnCompatibility  atomic.Bool
 	keypairs          Keypairs
 	handshake         Handshake
 	device            *Device

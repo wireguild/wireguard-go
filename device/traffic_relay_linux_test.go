@@ -19,14 +19,33 @@ import (
 // TestTrafficClassRelay marks an encrypted packet as congested between two
 // devices. The receiver should import CE but keep the original inner DSCP.
 func TestTrafficClassRelay(t *testing.T) {
-	var binds [2]conn.Bind
-	for i := range binds {
-		b, err := conn.NewStdNetBindWithTrafficClass(conn.TrafficClassConfig{CopyDSCP: true, ECN: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		binds[i] = b
+	for _, tc := range []struct {
+		name                    string
+		copyDSCP, compatibility bool
+		wantOuter               byte
+	}{
+		{"default", false, false, 2},
+		{"copy DSCP", true, false, 0xba},
+		{"legacy", false, true, 0},
+		{"legacy with DSCP", true, true, 0xb8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binds := [2]conn.Bind{conn.NewDefaultBind(), conn.NewDefaultBind()}
+			if tc.copyDSCP {
+				cfg := conn.DefaultTrafficClassConfig()
+				cfg.CopyDSCP = true
+				b, err := conn.NewStdNetBindWithTrafficClass(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				binds[1] = b
+			}
+			testTrafficClassRelay(t, binds, tc.compatibility, tc.wantOuter)
+		})
 	}
+}
+
+func testTrafficClassRelay(t *testing.T, binds [2]conn.Bind, compatibility bool, wantOuter byte) {
 	pair := genTestPairWithBinds(t, binds)
 	pair.Send(t, Ping, nil) // Complete the handshake before redirecting data.
 	src, dst := pair[1], pair[0]
@@ -55,7 +74,12 @@ func TestTrafficClassRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	src.dev.LookupPeer(dst.dev.staticIdentity.publicKey).SetEndpointFromPacket(ep)
+	peer := src.dev.LookupPeer(dst.dev.staticIdentity.publicKey)
+	peer.SetEndpointFromPacket(ep)
+	peer.SetECNCompatibility(compatibility)
+	if peer.SendsECN() == compatibility {
+		t.Fatalf("unexpected ECN mode for compatibility=%t", compatibility)
+	}
 
 	ping := func(tos byte) []byte {
 		p := tuntest.Ping(dst.ip, src.ip)
@@ -75,8 +99,8 @@ func TestTrafficClassRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	hdr, data, _, err := unix.ParseOneSocketControlMessage(oob[:nn])
-	if err != nil || hdr.Level != unix.IPPROTO_IP || hdr.Type != unix.IP_TOS || len(data) == 0 || data[0] != sent {
-		t.Fatalf("expected outer TOS %#x, got header %+v, data %x, error %v", sent, hdr, data, err)
+	if err != nil || hdr.Level != unix.IPPROTO_IP || hdr.Type != unix.IP_TOS || len(data) == 0 || data[0] != wantOuter {
+		t.Fatalf("expected outer TOS %#x, got header %+v, data %x, error %v", wantOuter, hdr, data, err)
 	}
 	if _, err := relay.WriteToUDP(buf[:n], &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(dst.dev.ListenPort())}); err != nil {
 		t.Fatal(err)
