@@ -44,11 +44,12 @@ jobs:
           go work init . ./bindings
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           go test -race -count=1 -timeout=3m ./tun ./conn
-      - name: Exercise Wintun adapter lifetime and encrypted IPv4 and IPv6 traffic
+      - name: Exercise Wintun and encrypted IPv4 and IPv6 traffic
+        id: integration
         run: |
           go test -c -tags=wintun_integration -o . ./tun ./device
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./tun.test.exe '-test.run' '^TestWintun' '-test.v' '-test.timeout=3m'
+          ./tun.test.exe '-test.run' '^TestWintun' '-test.skip' '^TestWintunReopenAndShutdown$' '-test.v' '-test.timeout=3m'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./device.test.exe '-test.run' '^TestWintun' '-test.v' '-test.timeout=3m'
       - name: Check out master for comparison
@@ -75,6 +76,9 @@ jobs:
           python -X utf8 .github/wintun_bench.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           go test -run '^$' -bench '^BenchmarkWinRingLoopback$' -benchmem -benchtime=3s -count=5 ./conn
+      - name: Check Wintun reopen and shutdown in a separate process
+        if: ${{ !cancelled() && steps.integration.outcome == 'success' }}
+        run: ./tun.test.exe '-test.run' '^TestWintunReopenAndShutdown$' '-test.v' '-test.timeout=3m'
       - name: Save CPU profiles and raw measurements
         if: always() && github.event_name != 'pull_request'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0

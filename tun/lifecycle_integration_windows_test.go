@@ -34,8 +34,8 @@ func TestWintunReopenAndShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer owner.Close()
-	var before uint32
-	for i := range 10 {
+	reopen := func(i int) {
+		t.Helper()
 		nic, err := OpenTUN(name, WintunOptions{RingCapacity: wintun.RingCapacityMin, BatchSize: 8})
 		if err != nil {
 			t.Fatalf("open %d: %v", i, err)
@@ -77,14 +77,34 @@ func TestWintunReopenAndShutdown(t *testing.T) {
 		if err := nic.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if i == 1 {
-			before = processHandles(t)
+	}
+
+	// Count the whole process after the reader and MTU monitor have exited.
+	// Keep the samples in memory so logging cannot affect the next count.
+	var counts [10]uint32
+	for i := range counts {
+		reopen(i)
+		counts[i] = processHandles(t)
+	}
+	before, after := counts[1], counts[len(counts)-1]
+	// Keep the original allowance after two warmup cycles. Give transient
+	// process handles up to one second to close without opening new sessions.
+	deadline := time.Now().Add(time.Second)
+	for after > before+4 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+		after = processHandles(t)
+	}
+	if after > before+4 {
+		// Record a second window to distinguish a plateau from continued
+		// growth. A failure in the first window still fails the test.
+		var extra [8]uint32
+		for i := range extra {
+			reopen(len(counts) + i)
+			extra[i] = processHandles(t)
 		}
+		t.Fatalf("handle growth after warmup: %d -> %d, counts=%v, additional cycles=%v", before, after, counts, extra)
 	}
-	// Allow a few transient runtime handles, but not one leaked handle per session.
-	if after := processHandles(t); after > before+4 {
-		t.Fatalf("handle growth after warmup: %d -> %d", before, after)
-	}
+	t.Logf("process handles after each close: %v, final=%d", counts, after)
 }
 
 func TestWintunWindowsMTU(t *testing.T) {
