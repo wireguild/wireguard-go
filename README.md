@@ -48,7 +48,7 @@ This will run on OpenBSD. It does not yet support sticky sockets. Fwmark is mapp
 
 ## Building
 
-Use Go 1.23.1 or later.
+Use Go 1.27.5 or later.
 
 ```sh
 git clone https://github.com/wireguild/wireguard-go.git
@@ -58,6 +58,17 @@ go test ./...
 ```
 
 On Unix, `make` builds the same binary and `make install` installs it under `$(PREFIX)/bin`.
+
+## Userspace networking
+
+The [netstack adapter](tun/netstack) uses the gVisor `go` branch at the revision pinned in [go.mod](go.mod). Call `Close` on the device returned by `CreateNetTUN` to shut down the stack. Numeric addresses work without DNS servers. Hostname lookups use only the configured servers.
+
+Run the in-memory IPv4, IPv6, DNS and ICMP tests and the UDP-to-TUN benchmark without a system tunnel or external peers.
+
+```sh
+go test -race ./tun/netstack
+go test -run '^$' -bench BenchmarkPacketRead -benchmem ./tun/netstack
+```
 
 ## License
 
