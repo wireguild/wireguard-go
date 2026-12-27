@@ -48,9 +48,9 @@ jobs:
         run: |
           go test -c -tags=wintun_integration -o . ./tun ./device
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./tun.test.exe -test.run '^TestWintun' -test.v -test.timeout=3m
+          ./tun.test.exe '-test.run' '^TestWintun' '-test.v' '-test.timeout=3m'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./device.test.exe -test.run '^TestWintun' -test.v -test.timeout=3m
+          ./device.test.exe '-test.run' '^TestWintun' '-test.v' '-test.timeout=3m'
       - name: Check out the pre-batching baseline
         if: github.event_name != 'pull_request'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -66,8 +66,8 @@ jobs:
           Copy-Item device/wintun_integration_windows_test.go baseline/device/
           go test -C baseline -c -tags=wintun_integration -o ../before.exe ./device
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./before.exe -test.run '^$' -test.bench '^BenchmarkWintunBaseline$' -test.benchmem -test.benchtime=2s -test.count=3
+          ./before.exe '-test.run' '^$' '-test.bench' '^BenchmarkWintunBaseline$' '-test.benchmem' '-test.benchtime=2s' '-test.count=3'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./device.test.exe -test.run '^$' -test.bench '^BenchmarkWintun' -test.benchmem -test.benchtime=2s -test.count=3 -test.timeout=15m
+          ./device.test.exe '-test.run' '^$' '-test.bench' '^BenchmarkWintun' '-test.benchmem' '-test.benchtime=2s' '-test.count=3' '-test.timeout=15m'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           go test -run '^$' -bench '^BenchmarkWinRingLoopback$' -benchmem -count=3 ./conn
