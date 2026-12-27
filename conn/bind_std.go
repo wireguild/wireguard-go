@@ -30,7 +30,8 @@ var (
 // methods for sending and receiving multiple datagrams per-syscall. See the
 // proposal in https://github.com/golang/go/issues/45886#issuecomment-1218301564.
 type StdNetBind struct {
-	mu            sync.Mutex // protects all fields except as specified
+	trafficClass  TrafficClassConfig // immutable
+	mu            sync.Mutex         // protects all fields except as specified
 	ipv4          *net.UDPConn
 	ipv6          *net.UDPConn
 	ipv4PC        *ipv4.PacketConn // will be nil on non-Linux
@@ -49,7 +50,16 @@ type StdNetBind struct {
 }
 
 func NewStdNetBind() Bind {
+	return newStdNetBind(TrafficClassConfig{})
+}
+
+func newStdNetBind(config TrafficClassConfig) *StdNetBind {
+	controlSize := stickyControlSize + gsoControlSize
+	if config.mask() != 0 {
+		controlSize += trafficClassControlSize
+	}
 	return &StdNetBind{
+		trafficClass: config,
 		udpAddrPool: sync.Pool{
 			New: func() any {
 				return &net.UDPAddr{
@@ -65,7 +75,7 @@ func NewStdNetBind() Bind {
 				msgs := make([]ipv6.Message, IdealBatchSize)
 				for i := range msgs {
 					msgs[i].Buffers = make(net.Buffers, 1)
-					msgs[i].OOB = make([]byte, 0, stickyControlSize+gsoControlSize)
+					msgs[i].OOB = make([]byte, 0, controlSize)
 				}
 				return &msgs
 			},
@@ -80,6 +90,7 @@ type StdNetEndpoint struct {
 	// supported. Typically this is a PKTINFO structure from/for control
 	// messages, see unix.PKTINFO for an example.
 	src []byte
+	ecn byte
 }
 
 var (
@@ -119,8 +130,8 @@ func (e *StdNetEndpoint) DstToString() string {
 	return e.AddrPort.String()
 }
 
-func listenNet(network string, port int) (*net.UDPConn, int, error) {
-	conn, err := listenConfig().ListenPacket(context.Background(), network, ":"+strconv.Itoa(port))
+func listenNet(lc *net.ListenConfig, network string, port int) (*net.UDPConn, int, error) {
+	conn, err := lc.ListenPacket(context.Background(), network, ":"+strconv.Itoa(port))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -150,19 +161,23 @@ func (s *StdNetBind) Open(uport uint16) ([]ReceiveFunc, uint16, error) {
 
 	// Attempt to open ipv4 and ipv6 listeners on the same port.
 	// If uport is 0, we can retry on failure.
+	lc := listenConfig()
+	if s.trafficClass.ECN {
+		lc = listenConfig(enableReceiveTrafficClass)
+	}
 again:
 	port := int(uport)
 	var v4conn, v6conn *net.UDPConn
 	var v4pc *ipv4.PacketConn
 	var v6pc *ipv6.PacketConn
 
-	v4conn, port, err = listenNet("udp4", port)
+	v4conn, port, err = listenNet(lc, "udp4", port)
 	if err != nil && !errors.Is(err, syscall.EAFNOSUPPORT) {
 		return nil, 0, err
 	}
 
 	// Listen on the same port as we're using for ipv4.
-	v6conn, port, err = listenNet("udp6", port)
+	v6conn, port, err = listenNet(lc, "udp6", port)
 	if uport == 0 && errors.Is(err, syscall.EADDRINUSE) && tries < 100 {
 		v4conn.Close()
 		tries++
@@ -272,6 +287,9 @@ func (s *StdNetBind) receiveIP(
 		addrPort := msg.Addr.(*net.UDPAddr).AddrPort()
 		ep := &StdNetEndpoint{AddrPort: addrPort} // TODO: remove allocation
 		getSrcFromControl(msg.OOB[:msg.NN], ep)
+		if s.trafficClass.ECN {
+			ep.ecn = getTrafficClass(msg.OOB[:msg.NN]) & 3
+		}
 		eps[i] = ep
 	}
 	return numMsgs, nil
@@ -339,6 +357,16 @@ func (e ErrUDPGSODisabled) Unwrap() error {
 }
 
 func (s *StdNetBind) Send(bufs [][]byte, endpoint Endpoint) error {
+	return s.SendWithTrafficClass(bufs, endpoint, nil)
+}
+
+// SendWithTrafficClass sends one outer traffic class per datagram.
+// Pass nil for unmarked traffic. Only configured bits are propagated.
+func (s *StdNetBind) SendWithTrafficClass(bufs [][]byte, endpoint Endpoint, classes []byte) error {
+	if classes != nil && len(classes) != len(bufs) {
+		return errors.New("expected one traffic class per datagram")
+	}
+	mask := s.TrafficClassMask()
 	s.mu.Lock()
 	blackhole := s.blackhole4
 	conn := s.ipv4
@@ -381,7 +409,7 @@ func (s *StdNetBind) Send(bufs [][]byte, endpoint Endpoint) error {
 	)
 retry:
 	if offload {
-		n := coalesceMessages(ua, endpoint.(*StdNetEndpoint), bufs, *msgs, setGSOSize)
+		n := coalesceMessages(ua, endpoint.(*StdNetEndpoint), bufs, *msgs, setGSOSize, classes, mask)
 		err = s.send(conn, br, (*msgs)[:n])
 		if err != nil && offload && errShouldDisableUDPGSO(err) {
 			offload = false
@@ -400,6 +428,9 @@ retry:
 			(*msgs)[i].Addr = ua
 			(*msgs)[i].Buffers[0] = bufs[i]
 			setSrcControl(&(*msgs)[i].OOB, endpoint.(*StdNetEndpoint))
+			if classes != nil {
+				setTrafficClass(&(*msgs)[i].OOB, is6, classes[i]&mask)
+			}
 		}
 		err = s.send(conn, br, (*msgs)[:len(bufs)])
 	}
@@ -447,7 +478,7 @@ const (
 
 type setGSOFunc func(control *[]byte, gsoSize uint16)
 
-func coalesceMessages(addr *net.UDPAddr, ep *StdNetEndpoint, bufs [][]byte, msgs []ipv6.Message, setGSO setGSOFunc) int {
+func coalesceMessages(addr *net.UDPAddr, ep *StdNetEndpoint, bufs [][]byte, msgs []ipv6.Message, setGSO setGSOFunc, classes []byte, mask byte) int {
 	var (
 		base     = -1 // index of msg we are currently coalescing into
 		gsoSize  int  // segmentation size of msgs[base]
@@ -463,7 +494,7 @@ func coalesceMessages(addr *net.UDPAddr, ep *StdNetEndpoint, bufs [][]byte, msgs
 			msgLen := len(buf)
 			baseLenBefore := len(msgs[base].Buffers[0])
 			freeBaseCap := cap(msgs[base].Buffers[0]) - baseLenBefore
-			if msgLen+baseLenBefore <= maxPayloadLen &&
+			if (classes == nil || classes[i]&mask == classes[i-1]&mask) && msgLen+baseLenBefore <= maxPayloadLen &&
 				msgLen <= gsoSize &&
 				msgLen <= freeBaseCap &&
 				dgramCnt < udpSegmentMaxDatagrams &&
@@ -490,6 +521,9 @@ func coalesceMessages(addr *net.UDPAddr, ep *StdNetEndpoint, bufs [][]byte, msgs
 		base++
 		gsoSize = len(buf)
 		setSrcControl(&msgs[base].OOB, ep)
+		if classes != nil {
+			setTrafficClass(&msgs[base].OOB, ep.DstIP().Is6(), classes[i]&mask)
+		}
 		msgs[base].Buffers[0] = buf
 		msgs[base].Addr = addr
 		dgramCnt = 1
@@ -526,6 +560,8 @@ func splitCoalescedMessages(msgs []ipv6.Message, firstMsgAt int, getGSO getGSOFu
 			copied := copy(msgs[n].Buffers[0], msg.Buffers[0][start:end])
 			msgs[n].N = copied
 			msgs[n].Addr = msg.Addr
+			// All GRO segments share the outer traffic class and packet info.
+			msgs[n].NN = copy(msgs[n].OOB, msg.OOB[:msg.NN])
 			start = end
 			end += gsoSize
 			if end > msg.N {

@@ -18,7 +18,8 @@ import (
 )
 
 type Device struct {
-	state struct {
+	trafficBind trafficClassBind // immutable, nil when disabled
+	state       struct {
 		// state holds the device's state. It is accessed atomically.
 		// Use the device.deviceState method to read it.
 		// device.deviceState does not acquire the mutex, so it captures only a snapshot.
@@ -287,6 +288,9 @@ func NewDevice(tunDevice tun.Device, bind conn.Bind, logger *Logger) *Device {
 	device.closed = make(chan struct{})
 	device.log = logger
 	device.net.bind = bind
+	if tb, ok := bind.(trafficClassBind); ok && tb.TrafficClassMask() != 0 {
+		device.trafficBind = tb
+	}
 	device.tun.device = tunDevice
 	mtu, err := device.tun.device.MTU()
 	if err != nil {

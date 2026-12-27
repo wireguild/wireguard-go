@@ -507,6 +507,11 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 				continue
 			}
 
+			if device.trafficBind != nil && device.trafficBind.TrafficClassMask()&3 != 0 {
+				if ep, ok := elem.endpoint.(interface{ ReceivedECN() byte }); ok && !decapsulateECN(elem.packet, ep.ReceivedECN()) {
+					continue
+				}
+			}
 			bufs = append(bufs, elem.buffer[:MessageTransportOffsetContent+len(elem.packet)])
 		}
 
