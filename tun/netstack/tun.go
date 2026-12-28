@@ -47,6 +47,7 @@ func (t *netTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	if pkt == nil {
 		return 0, os.ErrClosed
 	}
+	defer t.ep.notifySenders()
 	for i := range limit {
 		if i > 0 {
 			pkt = t.ep.Read()

@@ -3,6 +3,8 @@
 package netstack
 
 import (
+	"context"
+	"os"
 	"sync"
 	"sync/atomic"
 
@@ -34,6 +36,62 @@ type outboundEndpoint struct {
 	capacity int
 	dropped  atomic.Uint64
 	batches  sync.RWMutex
+	closed   atomic.Bool
+	waiters  atomic.Pointer[chan struct{}]
+}
+
+// WaitForOutboundSpace lets application senders slow down before UDP writes
+// overflow the link. At 75% occupancy it waits for the queue to drain to
+// half capacity. It does not reserve space against other senders.
+func (n *Net) WaitForOutboundSpace(ctx context.Context) error {
+	e := n.ep
+	if e.closed.Load() {
+		return os.ErrClosed
+	}
+	if e.NumQueued()*4 < e.capacity*3 {
+		return ctx.Err()
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		wait := e.waiters.Load()
+		if wait == nil {
+			ch := make(chan struct{})
+			if !e.waiters.CompareAndSwap(nil, &ch) {
+				continue
+			}
+			wait = &ch
+		}
+		// Subscribe before checking depth and Close to avoid a lost wakeup.
+		if e.closed.Load() {
+			return os.ErrClosed
+		}
+		if e.NumQueued() <= e.capacity/2 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-*wait:
+			if e.closed.Load() {
+				return os.ErrClosed
+			}
+			if e.NumQueued() <= e.capacity/2 {
+				return ctx.Err()
+			}
+		}
+	}
+}
+
+func (e *outboundEndpoint) notifySenders() {
+	wait := e.waiters.Load()
+	if wait == nil || (!e.closed.Load() && e.NumQueued() > e.capacity/2) {
+		return
+	}
+	if e.waiters.CompareAndSwap(wait, nil) {
+		close(*wait)
+	}
 }
 
 func (e *outboundEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
@@ -53,6 +111,8 @@ func (e *outboundEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip
 }
 
 func (e *outboundEndpoint) Close() {
+	e.closed.Store(true)
+	e.notifySenders()
 	e.batches.Lock()
 	defer e.batches.Unlock()
 	e.Endpoint.Close()

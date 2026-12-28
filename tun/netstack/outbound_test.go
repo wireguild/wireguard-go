@@ -3,6 +3,8 @@
 package netstack
 
 import (
+	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net/netip"
@@ -164,5 +166,106 @@ func BenchmarkOutboundBurst(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+func TestOutboundSpace(t *testing.T) {
+	for _, mode := range []string{"drain", "cancel", "close"} {
+		t.Run(mode, func(t *testing.T) {
+			dev, network, c := outboundUDP(t, Options{OutboundQueueSize: 4})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			for range 3 {
+				if err := network.WaitForOutboundSpace(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.Write([]byte{1}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			done := make(chan error, 4)
+			for range cap(done) {
+				go func() { done <- network.WaitForOutboundSpace(ctx) }()
+			}
+			for network.ep.waiters.Load() == nil {
+				select {
+				case err := <-done:
+					t.Fatalf("sender returned early: %v", err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				case <-time.After(time.Millisecond):
+				}
+			}
+			var want error
+			switch mode {
+			case "drain":
+				if _, err := dev.Read([][]byte{make([]byte, 1500)}, []int{0}, 0); err != nil {
+					t.Fatal(err)
+				}
+			case "cancel":
+				cancel()
+				want = context.Canceled
+			case "close":
+				dev.Close()
+				want = os.ErrClosed
+			}
+			for range cap(done) {
+				if err := <-done; err != want {
+					t.Fatalf("wait = %v, want %v", err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestOutboundPacedBurst(t *testing.T) {
+	const packets = 16385
+	dev, network, c := outboundUDP(t, Options{OutboundQueueSize: 64, BatchSize: 8})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	defer dev.Close()
+	done := make(chan error, 1)
+	go func() {
+		bufs := make([][]byte, dev.BatchSize())
+		sizes := make([]int, len(bufs))
+		for i := range bufs {
+			bufs[i] = make([]byte, 1500)
+		}
+		for want := 0; want < packets; {
+			n, err := dev.Read(bufs, sizes, 0)
+			if err != nil {
+				done <- err
+				return
+			}
+			for i := range n {
+				if sizes[i] != 20+8+64 || binary.BigEndian.Uint32(bufs[i][28:]) != uint32(want) {
+					done <- fmt.Errorf("invalid datagram at %d, size %d", want, sizes[i])
+					return
+				}
+				want++
+			}
+		}
+		done <- nil
+	}()
+	buf := make([]byte, 64)
+	for i := range packets {
+		if err := network.WaitForOutboundSpace(ctx); err != nil {
+			t.Fatal(err)
+		}
+		binary.BigEndian.PutUint32(buf, uint32(i))
+		if _, err := c.Write(buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if q := network.OutboundQueueStats(); q.Queued != 0 || q.Dropped != 0 {
+		t.Fatalf("unexpected queue stats: %+v", q)
 	}
 }
