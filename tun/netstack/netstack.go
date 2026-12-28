@@ -109,7 +109,7 @@ func CreateNetTUNWithOptions(localAddresses, dnsServers []netip.Addr, mtu int, o
 		return nil, nil, fmt.Errorf("could not enable TCP SACK: %v", tcpipErr)
 	}
 
-	tcpipErr = dev.stack.CreateNIC(1, dev.ep)
+	tcpipErr = dev.stack.CreateNICWithOptions(1, dev.ep, stack.NICOptions{QDisc: dev.ep})
 	if tcpipErr != nil {
 		return nil, nil, fmt.Errorf("CreateNIC: %v", tcpipErr)
 	}

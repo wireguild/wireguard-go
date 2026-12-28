@@ -124,3 +124,24 @@ func TestPiggybackWhileFallbackBlocked(t *testing.T) {
 		}
 	})
 }
+
+func TestPiggybackReuseWakeup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPiggyback()
+		p.Queue(1, 1)
+		p.Take()
+		time.Sleep(reportDelay / 2)
+		p.Queue(64, 64)
+		start := time.Now()
+		stop := errors.New("stop")
+		err := p.Run(t.Context(), func(h, n uint64) error {
+			if h != 64 || n != 64 || time.Since(start) != reportDelay {
+				t.Fatal(h, n, time.Since(start))
+			}
+			return stop
+		})
+		if err != stop {
+			t.Fatal(err)
+		}
+	})
+}

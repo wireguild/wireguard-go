@@ -12,9 +12,9 @@ type pathSample struct {
 	sentAt, baseTime time.Time
 }
 
-func (s *Sender) sampleSend() {
+func (s *Sender) sampleSend(id uint64) {
 	if s.sample.id == 0 {
-		s.sample.id = s.sent
+		s.sample.id = id
 		s.sample.sentAt = time.Now()
 		if s.sample.baseTime.IsZero() {
 			s.sample.baseTime = s.sample.sentAt

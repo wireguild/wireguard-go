@@ -89,6 +89,31 @@ func TestOutboundPartialWrite(t *testing.T) {
 	}
 }
 
+func TestOutboundSinglePacketLifetime(t *testing.T) {
+	dev, network, _ := outboundUDP(t, Options{OutboundQueueSize: 1})
+	// gVisor returns UDP send credit via OnRelease. Queued and rejected
+	// datagrams must both return it before the TUN reader runs.
+	released := 0
+	for _, payload := range []string{"first", "dropped"} {
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+			Payload:   buffer.MakeWithData([]byte(payload)),
+			OnRelease: func() { released++ },
+		})
+		err := network.ep.WritePacket(pkt)
+		pkt.DecRef()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if q := network.OutboundQueueStats(); released != 2 || q.Queued != 1 || q.Dropped != 1 {
+		t.Fatalf("released %d, queue %+v", released, q)
+	}
+	buf, sizes := make([]byte, 8), []int{0}
+	if n, err := dev.Read([][]byte{buf}, sizes, 0); err != nil || n != 1 || string(buf[:sizes[0]]) != "first" {
+		t.Fatalf("read %d, data %q: %v", n, buf, err)
+	}
+}
+
 func TestOutboundWireBytes(t *testing.T) {
 	dev, network, _ := outboundUDP(t, Options{})
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{

@@ -126,6 +126,25 @@ func TestFeedbackPerThousand(t *testing.T) {
 	}
 }
 
+func TestDuplexLatencySummary(t *testing.T) {
+	const name = "BenchmarkWintunDuplexRates/pipelined-burst/bytes=1300-mbps=0"
+	rows, err := parse(name + "-4 60 50000000 ns/op 123 udp-p99-us 135 tx-udp-p99-us 96 rx-udp-p99-us 160 udp-drained-p99-us 700 udp-samples 2 loss-% 100 tx-sent 100 tx-tun-read 100 tx-bind-send 96 tx-bind-recv 96 tx-tun-write 96 tx-delivered 100 rx-sent 100 rx-tun-read 100 rx-bind-send 100 rx-bind-recv 100 rx-tun-write 100 rx-delivered")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	r := runner{summary: &out}
+	r.compare("duplex", []round{{"branch": rows}})
+	if len(r.failures) != 0 {
+		t.Fatal(r.failures)
+	}
+	for _, metric := range []string{"123 udp-p99-us", "135 tx-udp-p99-us", "96 rx-udp-p99-us", "160 udp-drained-p99-us", "700 udp-samples", "2 loss-%"} {
+		if !strings.Contains(out.String(), metric) {
+			t.Errorf("missing %q in %s", metric, out.String())
+		}
+	}
+}
+
 func TestDuplexQueueIncludesControlTraffic(t *testing.T) {
 	const name = "BenchmarkWintunDuplexRates/adaptive/bytes=64-mbps=0"
 	m := metrics{"rx-admitted": 103, "rx-queued": 2}
@@ -139,5 +158,27 @@ func TestDuplexQueueIncludesControlTraffic(t *testing.T) {
 	r.compare("duplex", []round{{"branch": {name: {m}}}})
 	if len(r.failures) != 0 || !strings.Contains(out.String(), "103 packets including control traffic, 2 still queued") {
 		t.Fatal(out.String(), r.failures)
+	}
+}
+
+func TestFeedbackLossAfterDrain(t *testing.T) {
+	for _, profile := range []string{"adaptive", "piggyback", "slow-adaptive", "slow-piggyback", "pipelined-piggyback", "dualRIO"} {
+		t.Run(profile, func(t *testing.T) {
+			r := runner{dir: t.TempDir()}
+			name := "BenchmarkWintunDuplexRates/" + profile + "/bytes=64-mbps=0"
+			good := name + "-4 60 50000000 ns/op 128 tx-sent 128 tx-delivered 64 rx-sent 64 rx-delivered 3 late\n"
+			bad := strings.Replace(good, "64 rx-delivered", "63 rx-delivered", 1)
+			rows := r.collect("duplex", []byte(good+bad), nil, 1, 2)
+			if len(rows[name]) != 2 || rows[name][1]["rx-delivered"] != 63 {
+				t.Fatal("lost sample metrics", rows)
+			}
+			if profile == "dualRIO" {
+				if len(r.failures) != 0 {
+					t.Fatal(r.failures)
+				}
+			} else if len(r.failures) != 1 || !strings.Contains(r.failures[0], "sample 2 lost 1 rx") {
+				t.Fatal(r.failures)
+			}
+		})
 	}
 }

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-// Package udpflow limits outstanding application UDP datagrams using feedback
-// from a cooperating receiver. It does not retransmit missing datagrams.
+// Package udpflow helps UDP applications share local CPU with Burst or limit
+// outstanding datagrams with receiver feedback. It does not retransmit losses.
 package udpflow
 
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -20,12 +21,15 @@ const (
 // Sender controls one direction of one session of similar-sized datagrams.
 // Use one sending goroutine. Feedback and Stats may run concurrently.
 type Sender struct {
-	blockedAt                 time.Time
-	sample                    pathSample
-	progress                  chan struct{}
-	timer                     *time.Timer
-	stats                     Stats
-	sent, through, delivered  uint64
+	blockedAt time.Time
+	sample    pathSample
+	progress  chan struct{}
+	timer     *time.Timer
+	stats     Stats
+	// Only Next advances sent. Feedback publishes a nonzero fastLimit
+	// only while a delay sample is already in flight.
+	sent, fastLimit           atomic.Uint64
+	through, delivered        uint64
 	growAfter, reducedThrough uint64
 	delay                     time.Duration
 	mu                        sync.Mutex
@@ -55,16 +59,29 @@ func (s *Sender) Stats() Stats {
 // If feedback stops, allow one probe at a time with exponential backoff.
 // Discard the sender at session end or on a fatal write error.
 func (s *Sender) Next(ctx context.Context) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	sent := s.sent.Load()
+	if sent < s.fastLimit.Load() {
+		s.sent.Store(sent + 1)
+		return sent + 1, nil
+	}
+	return s.nextSlow(ctx, sent)
+}
+
+func (s *Sender) nextSlow(ctx context.Context, sent uint64) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		if s.sent-s.through < s.stats.Window {
-			s.sent++
-			s.sampleSend()
-			return s.sent, nil
+		if sent-s.through < s.stats.Window {
+			s.sent.Store(sent + 1)
+			s.sampleSend(sent + 1)
+			s.fastLimit.Store(s.through + s.stats.Window)
+			return sent + 1, nil
 		}
 		s.stats.Waits++
 		s.waiting = true
@@ -93,10 +110,10 @@ func (s *Sender) Next(ctx context.Context) (uint64, error) {
 			s.stats.FeedbackDelay, s.stats.PacketsPerSecond = 0, 0
 			s.constrained = false
 			s.delay = min(2*s.delay, time.Second)
-			s.sent++
-			s.sampleSend()
-			s.growAfter = s.sent + s.stats.Window
-			return s.sent, nil
+			s.sent.Store(sent + 1)
+			s.sampleSend(sent + 1)
+			s.growAfter = sent + 1 + s.stats.Window
+			return sent + 1, nil
 		}
 		s.waiting = false
 	}
@@ -110,7 +127,7 @@ func (s *Sender) Next(ctx context.Context) (uint64, error) {
 func (s *Sender) Feedback(through, delivered uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if through <= s.through || through > s.sent || delivered <= s.delivered || delivered > through {
+	if through <= s.through || through > s.sent.Load() || delivered <= s.delivered || delivered > through {
 		return
 	}
 	// Only a full window tells us that the producer needs more credit.
@@ -125,6 +142,9 @@ func (s *Sender) Feedback(through, delivered uint64) {
 		s.sampleDelivery(through, delivered, now)
 	}
 	if stalled || gap {
+		// Revoke unused credit before recording the end of the burst.
+		s.fastLimit.Store(0)
+		sent := s.sent.Load()
 		s.sample = pathSample{}
 		if through > s.reducedThrough && s.stats.Window > minWindow {
 			// A delayed report can also reflect scheduling or reverse-path
@@ -135,9 +155,9 @@ func (s *Sender) Feedback(through, delivered uint64) {
 			}
 			s.stats.Window = max(minWindow, s.stats.Window-cut)
 			s.stats.Reductions++
-			s.reducedThrough = s.sent
+			s.reducedThrough = sent
 		}
-		s.growAfter = s.sent + s.stats.Window
+		s.growAfter = sent + s.stats.Window
 		s.constrained = false
 	} else if through >= s.growAfter {
 		if s.constrained {
@@ -147,6 +167,12 @@ func (s *Sender) Feedback(through, delivered uint64) {
 		s.growAfter = through + s.stats.Window
 	}
 	s.through, s.delivered = through, delivered
+	if s.sample.id == 0 {
+		// Take the lock on the next send to start the next sample.
+		s.fastLimit.Store(0)
+	} else {
+		s.fastLimit.Store(through + s.stats.Window)
+	}
 	s.stats.Reports++
 	s.delay = probeDelay
 	if s.waiting {

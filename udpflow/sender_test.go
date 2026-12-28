@@ -237,3 +237,21 @@ func TestDroppedReports(t *testing.T) {
 		}
 	})
 }
+
+func TestSenderRevokesUnusedCredit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := NewSender()
+		advance(t, s, 1, 80)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := s.Next(ctx); err != context.Canceled {
+			t.Fatal(err)
+		}
+		s.Feedback(16, 15)
+		start := time.Now()
+		advance(t, s, 81, 81)
+		if time.Since(start) != probeDelay || s.Stats().Probes != 1 {
+			t.Fatal("sent with revoked credit")
+		}
+	})
+}

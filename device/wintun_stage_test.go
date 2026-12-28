@@ -274,3 +274,10 @@ func TestPiggybackStageSizes(t *testing.T) {
 		}
 	}
 }
+
+func (s stageBind) ReceiveBatchQueue() int {
+	if b, ok := s.Bind.(interface{ ReceiveBatchQueue() int }); ok {
+		return b.ReceiveBatchQueue()
+	}
+	return 0
+}

@@ -99,7 +99,18 @@ func (e *outboundEndpoint) notifySenders() {
 	}
 }
 
+// WritePacket implements stack.QueueingDiscipline directly. The default
+// discipline allocates a one-element PacketBufferList for every datagram.
+func (e *outboundEndpoint) WritePacket(pkt *stack.PacketBuffer) tcpip.Error {
+	_, err := e.enqueue([]*stack.PacketBuffer{pkt})
+	return err
+}
+
 func (e *outboundEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	return e.enqueue(pkts.AsSlice())
+}
+
+func (e *outboundEndpoint) enqueue(pkts []*stack.PacketBuffer) (int, tcpip.Error) {
 	e.batches.RLock()
 	defer e.batches.RUnlock()
 	if e.closed.Load() {
@@ -107,14 +118,14 @@ func (e *outboundEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip
 	}
 	n := 0
 enqueue:
-	for _, pkt := range pkts.AsSlice() {
+	for _, pkt := range pkts {
 		b := pkt.ToBuffer()
 		select {
 		case e.queue <- b:
 			n++
 		default:
 			b.Release()
-			e.dropped.Add(uint64(pkts.Len() - n))
+			e.dropped.Add(uint64(len(pkts) - n))
 			break enqueue
 		}
 	}

@@ -80,6 +80,7 @@ func runWintunCase(b *testing.B, p wintunPair, port *uint16, network, direction 
 }
 
 type loadSchedule struct {
+	cooperative      bool
 	piggyback        bool
 	slow             bool
 	adaptive         bool
@@ -111,6 +112,9 @@ func runWithSchedule(b *testing.B, p wintunPair, port *uint16, network, directio
 		(*port)++
 		if direction != "receive" {
 			f := &loadFlow{src: client, dst: server, tx: true, yieldEvery: schedule.txBurst}
+			if schedule.cooperative {
+				f.burst = new(udpflow.Burst)
+			}
 			if remote, ok := p.remote.tun.device.(stageTun); ok {
 				path := remote.in.Load()
 				f.firstWrite = &path.firstWrite[i]
@@ -248,6 +252,9 @@ func loadSockets(b testing.TB, p wintunPair, network string, port uint16) (net.C
 var observeLoad func(*testing.B, wintunPair) func()
 
 type loadFlow struct {
+	burst                    *udpflow.Burst
+	lateDelays               []time.Duration
+	delays                   []time.Duration
 	slow                     bool
 	control                  *loadControl
 	yieldEvery               uint64
@@ -265,6 +272,10 @@ type loadFlow struct {
 
 func (f *loadFlow) send(ctx context.Context, stop *atomic.Bool, packet []byte, tcp bool, epoch time.Time, pace udpPacer) error {
 	var credit int64
+	var original [8]byte
+	if len(packet) >= 24 {
+		copy(original[:], packet[16:24])
+	}
 	if f.control != nil && f.control.incoming != nil {
 		packet = slices.Grow(packet, feedbackTrailer)
 	}
@@ -305,6 +316,11 @@ func (f *loadFlow) send(ctx context.Context, stop *atomic.Bool, packet []byte, t
 		if id == 1 {
 			f.firstSend = time.Now()
 		}
+		// Sample one in 64 datagrams with the Windows high-resolution clock.
+		sampled := !tcp && len(packet) >= 24 && id%64 == 0
+		if sampled {
+			binary.LittleEndian.PutUint64(packet[16:], uint64(udpTimestamp()))
+		}
 		data := packet
 		if c := f.control; c != nil && c.incoming != nil {
 			if high, count, ok := c.incoming.Take(); ok {
@@ -314,13 +330,18 @@ func (f *loadFlow) send(ctx context.Context, stop *atomic.Bool, packet []byte, t
 			}
 		}
 		n, err := f.src.Write(data)
+		if sampled {
+			copy(packet[16:24], original[:])
+		}
 		if err != nil {
 			return err
 		}
 		if n != len(data) {
 			return io.ErrShortWrite
 		}
-		if f.yieldEvery != 0 && id%f.yieldEvery == 0 {
+		if f.burst != nil {
+			f.burst.AfterWrite(n)
+		} else if f.yieldEvery != 0 && id%f.yieldEvery == 0 {
 			runtime.Gosched()
 		}
 	}
@@ -362,7 +383,11 @@ func (f *loadFlow) receive(stop *atomic.Bool, want []byte, tcp bool, ready *sync
 		if trailer {
 			n -= feedbackTrailer
 		}
-		if n != len(want) || !bytes.Equal(buf[16:n], want[16:]) {
+		start := 16
+		if !tcp && n >= 24 && binary.LittleEndian.Uint64(buf)%64 == 0 {
+			start = 24
+		}
+		if n != len(want) || !bytes.Equal(buf[start:n], want[start:]) {
 			return fmt.Errorf("invalid payload of %d bytes", n)
 		}
 		id := binary.LittleEndian.Uint64(buf)
@@ -392,7 +417,19 @@ func (f *loadFlow) receive(stop *atomic.Bool, want []byte, tcp bool, ready *sync
 			f.firstDelivery = time.Now()
 		}
 		f.delivered++
-		if !stop.Load() {
+		duringRun := !stop.Load()
+		if start == 24 {
+			delay := udpTimestamp() - int64(binary.LittleEndian.Uint64(buf[16:]))
+			if delay < 0 {
+				return fmt.Errorf("host clock moved backwards")
+			}
+			if duringRun {
+				f.delays = append(f.delays, time.Duration(delay))
+			} else {
+				f.lateDelays = append(f.lateDelays, time.Duration(delay))
+			}
+		}
+		if duringRun {
 			f.measured++
 			// Pause application consumption, including feedback, on both ends.
 			if f.slow && f.measured%1024 == 0 {
@@ -492,6 +529,7 @@ func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool, mbps int
 	if flows[0].control != nil {
 		observeFeedback(b, flows)
 	}
+	reportUDPDelays(flows, b.ReportMetric)
 	var sent, delivered, tx, rx, txSent, txDelivered uint64
 	var latest, delayed time.Duration
 	var missed, matched int
@@ -613,4 +651,53 @@ func measureWintunPPS(b *testing.B, p wintunPair, nic tun.Device, port uint16, s
 	b.ReportMetric(float64(t.late), "late")
 	b.ReportMetric(100*float64(t.sent-t.received-t.late)/float64(t.sent), "loss-%")
 	b.ReportMetric(t.p99, "p99-us")
+}
+
+// Report both the timed interval and all delivered samples. Under overload
+// the slowest packets can arrive during the drain and skew the timed p99.
+func reportUDPDelays(flows []*loadFlow, report func(float64, string)) {
+	var tx, rx, late []time.Duration
+	for _, f := range flows {
+		if f.tx {
+			tx = append(tx, f.delays...)
+		} else {
+			rx = append(rx, f.delays...)
+		}
+		late = append(late, f.lateDelays...)
+	}
+	percentile := func(values []time.Duration, p int, name string) {
+		if len(values) > 0 {
+			report(float64(values[(len(values)-1)*p/100])/1000, name)
+		}
+	}
+	slices.Sort(tx)
+	slices.Sort(rx)
+	percentile(tx, 99, "tx-udp-p99-us")
+	percentile(rx, 99, "rx-udp-p99-us")
+	all := append(tx, rx...)
+	if len(all) > 0 {
+		slices.Sort(all)
+		percentile(all, 50, "udp-p50-us")
+		percentile(all, 99, "udp-p99-us")
+		report(float64(len(all)), "udp-samples")
+	}
+	if len(late) > 0 {
+		all = append(all, late...)
+		slices.Sort(all)
+	}
+	percentile(all, 99, "udp-drained-p99-us")
+}
+
+func TestUDPDelayAccounting(t *testing.T) {
+	tx := make([]time.Duration, 100)
+	for i := range tx {
+		tx[i] = time.Duration(100-i) * time.Microsecond
+	}
+	metrics := map[string]float64{}
+	reportUDPDelays([]*loadFlow{{tx: true, delays: tx}, {delays: []time.Duration{200 * time.Microsecond}, lateDelays: []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}}}, func(v float64, k string) { metrics[k] = v })
+	for k, want := range map[string]float64{"tx-udp-p99-us": 99, "rx-udp-p99-us": 200, "udp-p50-us": 51, "udp-p99-us": 100, "udp-samples": 101, "udp-drained-p99-us": 1000} {
+		if got := metrics[k]; got != want {
+			t.Errorf("%s=%v, want %v", k, got, want)
+		}
+	}
 }

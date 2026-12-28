@@ -101,10 +101,16 @@ func NewWinRingBindWithQueueSize(batchSize, queueSize int) (Bind, error) {
 // Zero values select a single packet, 1024 slots per ring and system
 // socket buffer defaults. Socket buffers are measured in bytes.
 type WinRingOptions struct {
-	BatchSize         int
-	QueueSize         int
+	BatchSize int
+	QueueSize int
+	// ReceiveQueueSize overrides QueueSize for RX only. Each additional
+	// slot costs 2 KiB per family. Zero inherits QueueSize.
+	ReceiveQueueSize  int
 	ReceiveBufferSize int
 	SendBufferSize    int
+	// ReceiveBatchQueue enables ordered read-ahead in the WireGuard device.
+	// Zero processes batches inline. Accepts up to 64 batches per family.
+	ReceiveBatchQueue int
 }
 
 // NewWinRingBindWithOptions creates a registered I/O bind. The standard
@@ -119,9 +125,15 @@ func NewWinRingBindWithOptions(opts WinRingOptions) (Bind, error) {
 			return nil, fmt.Errorf("invalid RIO socket buffer size %d", size)
 		}
 	}
+	if opts.ReceiveBatchQueue < 0 || opts.ReceiveBatchQueue > 64 {
+		return nil, fmt.Errorf("unsupported RIO receive batch queue %d", opts.ReceiveBatchQueue)
+	}
 	batchSize, queueSize := opts.BatchSize, opts.QueueSize
 	if queueSize != 0 && (queueSize < 64 || queueSize > 8192) {
 		return nil, fmt.Errorf("unsupported RIO queue size %d", queueSize)
+	}
+	if n := opts.ReceiveQueueSize; n != 0 && (n < 64 || n > 16384) {
+		return nil, fmt.Errorf("unsupported RIO receive queue size %d", n)
 	}
 	switch batchSize {
 	case 1, 8, 16, 32, 64:
@@ -341,7 +353,11 @@ func (bind *afWinRingBind) Open(family int32, sa windows.Sockaddr, opts WinRingO
 			return nil, fmt.Errorf("RIO SO_SNDBUF: %w", err)
 		}
 	}
-	err = bind.rx.Open(size)
+	rxSize := opts.ReceiveQueueSize
+	if rxSize == 0 {
+		rxSize = size
+	}
+	err = bind.rx.Open(rxSize)
 	if err != nil {
 		return nil, err
 	}
@@ -349,7 +365,7 @@ func (bind *afWinRingBind) Open(family int32, sa windows.Sockaddr, opts WinRingO
 	if err != nil {
 		return nil, err
 	}
-	bind.rq, err = winrio.CreateRequestQueue(bind.sock, uint32(size), 1, uint32(size), 1, bind.rx.cq, bind.tx.cq, 0)
+	bind.rq, err = winrio.CreateRequestQueue(bind.sock, uint32(rxSize), 1, uint32(size), 1, bind.rx.cq, bind.tx.cq, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -419,6 +435,8 @@ func (bind *WinRingBind) Close() error {
 }
 
 func (bind *WinRingBind) BatchSize() int { return max(1, bind.options.BatchSize) }
+
+func (bind *WinRingBind) ReceiveBatchQueue() int { return bind.options.ReceiveBatchQueue }
 
 func (bind *WinRingBind) SetMark(mark uint32) error { return nil }
 

@@ -22,33 +22,40 @@ import (
 func BenchmarkWintunDuplexRates(b *testing.B) {
 	const streams = 4
 	for index, profile := range []struct {
-		name                 string
-		batch, buffer, depth int
-		drain, remoteRIO     bool
-		rioBatch, socket     int
+		name                      string
+		batch, buffer, depth      int
+		drain, remoteRIO          bool
+		rioBatch, socket, rxDepth int
 	}{
-		{"default", 1, 0, 1024, false, false, 0, 0},
-		{"buffers", 1, 2 << 20, 1024, false, false, 0, 0},
-		{"batch", 8, 0, 1024, false, false, 0, 0},
-		{"combined", 8, 2 << 20, 1024, false, false, 0, 0},
-		{"burst", 8, 2 << 20, 4096, false, false, 0, 0},
-		{"drain", 8, 2 << 20, 4096, true, false, 0, 0},
-		{"dualRIO", 8, 2 << 20, 4096, true, true, 0, 0},
-		{"adaptive", 8, 2 << 20, 4096, true, true, 0, 0},
-		{"slow", 8, 2 << 20, 4096, true, true, 0, 0},
-		{"slow-adaptive", 8, 2 << 20, 4096, true, true, 0, 0},
-		{"piggyback", 8, 2 << 20, 4096, true, true, 0, 0},
-		{"slow-piggyback", 8, 2 << 20, 4096, true, true, 0, 0},
-		{"wide", 8, 2 << 20, 4096, true, true, 32, 0},
-		{"socket", 8, 2 << 20, 4096, true, true, 8, 4 << 20},
-		{"wideSocket", 8, 2 << 20, 4096, true, true, 32, 4 << 20},
-		{"deep", 8, 2 << 20, 8192, true, true, 32, 0},
-		{"deepSocket", 8, 2 << 20, 8192, true, true, 32, 4 << 20},
+		{"default", 1, 0, 1024, false, false, 0, 0, 0},
+		{"buffers", 1, 2 << 20, 1024, false, false, 0, 0, 0},
+		{"batch", 8, 0, 1024, false, false, 0, 0, 0},
+		{"combined", 8, 2 << 20, 1024, false, false, 0, 0, 0},
+		{"burst", 8, 2 << 20, 4096, false, false, 0, 0, 0},
+		{"drain", 8, 2 << 20, 4096, true, false, 0, 0, 0},
+		{"dualRIO", 8, 2 << 20, 4096, true, true, 0, 0, 0},
+		{"pipelined", 8, 2 << 20, 4096, true, true, 0, 0, 0},
+		{"pipelined-burst", 8, 2 << 20, 4096, true, true, 0, 0, 0},
+		{"pipelined-piggyback", 8, 2 << 20, 4096, true, true, 0, 0, 0},
+		{"rxBurst", 8, 2 << 20, 4096, true, true, 0, 0, 16384},
+		{"adaptive", 8, 2 << 20, 4096, true, true, 0, 0, 0},
+		{"slow", 8, 2 << 20, 4096, true, true, 0, 0, 0},
+		{"slow-adaptive", 8, 2 << 20, 4096, true, true, 0, 0, 0},
+		{"piggyback", 8, 2 << 20, 4096, true, true, 0, 0, 0},
+		{"slow-piggyback", 8, 2 << 20, 4096, true, true, 0, 0, 0},
+		{"wide", 8, 2 << 20, 4096, true, true, 32, 0, 0},
+		{"socket", 8, 2 << 20, 4096, true, true, 8, 4 << 20, 0},
+		{"wideSocket", 8, 2 << 20, 4096, true, true, 32, 4 << 20, 0},
+		{"deep", 8, 2 << 20, 8192, true, true, 32, 0, 0},
+		{"deepSocket", 8, 2 << 20, 8192, true, true, 32, 4 << 20, 0},
 	} {
 		b.Run(profile.name, func(b *testing.B) {
 			var tx, rx atomic.Pointer[stagePath]
 			batch := max(profile.rioBatch, profile.batch)
-			opts := conn.WinRingOptions{BatchSize: batch, QueueSize: profile.depth, ReceiveBufferSize: profile.socket, SendBufferSize: profile.socket}
+			opts := conn.WinRingOptions{BatchSize: batch, QueueSize: profile.depth, ReceiveQueueSize: profile.rxDepth, ReceiveBufferSize: profile.socket, SendBufferSize: profile.socket}
+			if strings.HasPrefix(profile.name, "pipelined") {
+				opts.ReceiveBatchQueue = 16
+			}
 			local, err := conn.NewWinRingBindWithOptions(opts)
 			checkWindows(b, err)
 			if _, ok := local.(*conn.WinRingBind); !ok {
@@ -78,6 +85,9 @@ func BenchmarkWintunDuplexRates(b *testing.B) {
 			port := uint16(31200)
 			for _, tc := range []struct{ size, mbps int }{{64, 50}, {1300, 500}, {64, 100}, {1300, 1000}, {64, 150}, {1300, 2000}, {64, 0}, {1300, 0}} {
 				slow := strings.HasPrefix(profile.name, "slow")
+				if profile.name == "pipelined-burst" && tc.size < 1200 {
+					continue
+				}
 				if slow && tc.mbps != 0 {
 					continue
 				}
@@ -93,6 +103,7 @@ func BenchmarkWintunDuplexRates(b *testing.B) {
 					}()
 					s := defaultLoadSchedule("udp", tc.mbps)
 					s.windowsBuffer = profile.buffer
+					s.cooperative = profile.name == "pipelined-burst"
 					s.piggyback = piggy
 					s.adaptive = piggy || strings.HasSuffix(profile.name, "adaptive")
 					s.slow = slow

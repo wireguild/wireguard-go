@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wireguild/wireguard-go/conn"
@@ -80,39 +81,113 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 
 	device.log.Verbosef("Routine: receive incoming %s - started", recvName)
 
-	// receive datagrams until conn is closed
-
-	var (
-		bufsArrs    = make([]*[MaxMessageSize]byte, maxBatchSize)
-		bufs        = make([][]byte, maxBatchSize)
-		err         error
-		sizes       = make([]int, maxBatchSize)
-		count       int
-		endpoints   = make([]conn.Endpoint, maxBatchSize)
-		deathSpiral int
-		elemsByPeer peerBatches[QueueInboundElementsContainer]
-	)
-
-	for i := range bufsArrs {
-		bufsArrs[i] = device.GetMessageBuffer()
-		bufs[i] = bufsArrs[i][:]
+	var groups peerBatches[QueueInboundElementsContainer]
+	depth := 0
+	if b, ok := device.net.bind.(interface{ ReceiveBatchQueue() int }); ok {
+		depth = b.ReceiveBatchQueue()
 	}
+	device.readBatches(maxBatchSize, depth, recv, func(batch *receiveBatch) {
+		device.processIncoming(batch, &groups)
+	})
+}
 
-	defer func() {
-		for i := range maxBatchSize {
-			if bufsArrs[i] != nil {
-				device.PutMessageBuffer(bufsArrs[i])
-			}
+type receiveBatch struct {
+	buffers   []*[MaxMessageSize]byte
+	bufs      [][]byte
+	sizes     []int
+	endpoints []conn.Endpoint
+	count     int
+}
+
+func (device *Device) newReceiveBatch(size int) *receiveBatch {
+	b := &receiveBatch{
+		buffers:   make([]*[MaxMessageSize]byte, size),
+		bufs:      make([][]byte, size),
+		sizes:     make([]int, size),
+		endpoints: make([]conn.Endpoint, size),
+	}
+	for i := range b.buffers {
+		b.buffers[i] = device.GetMessageBuffer()
+		b.bufs[i] = b.buffers[i][:]
+	}
+	return b
+}
+
+func (device *Device) releaseReceiveBatch(b *receiveBatch) {
+	for _, buf := range b.buffers {
+		device.PutMessageBuffer(buf)
+	}
+}
+
+// receiveRing has one producer. The worker and the reader take turns
+// draining it, so only one goroutine accesses peer state at a time.
+// Publishing tail transfers a batch to the consumer. Advancing head
+// returns its buffers to the reader after processing.
+type receiveRing struct {
+	slots      []*receiveBatch
+	head, tail atomic.Uint64
+	consumer   chan struct{}
+	wake       chan struct{}
+}
+
+func (q *receiveRing) drain(process func(*receiveBatch)) {
+	q.consumer <- struct{}{}
+	defer func() { <-q.consumer }()
+	// Bound the work to the batches available at entry.
+	end := q.tail.Load()
+	for i := q.head.Load(); i != end; i++ {
+		process(q.slots[i%uint64(len(q.slots))])
+		q.head.Store(i + 1)
+	}
+}
+
+// readBatches keeps one reader and one ordered consumer per receive function.
+// At most depth batches are pending or being processed, plus the active read.
+// If the consumer falls behind, drain in order and process inline until idle.
+func (device *Device) readBatches(size, depth int, recv conn.ReceiveFunc, process func(*receiveBatch)) {
+	b := device.newReceiveBatch(size)
+	var q *receiveRing
+	if depth > 0 {
+		q = &receiveRing{
+			slots:    make([]*receiveBatch, depth),
+			wake:     make(chan struct{}, 1),
+			consumer: make(chan struct{}, 1),
 		}
-	}()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for range q.wake {
+				q.drain(process)
+			}
+		}()
+		defer func() {
+			close(q.wake)
+			<-done
+			for _, batch := range q.slots {
+				if batch != nil {
+					device.releaseReceiveBatch(batch)
+				}
+			}
+		}()
+	}
+	defer func() { device.releaseReceiveBatch(b) }()
+	deathSpiral := 0
 
+	var inline bool
 	for {
-		count, err = recv(bufs, sizes, endpoints)
+		var start time.Time
+		// Full reads suggest a backlog even after a scheduling pause.
+		// Start timing only after a short read. A single-slot bind cannot
+		// distinguish a short batch, so it always uses the idle timer.
+		if inline && (size == 1 || b.count < size) {
+			start = time.Now()
+		}
+		count, err := recv(b.bufs, b.sizes, b.endpoints)
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
 			}
-			device.log.Verbosef("Failed to receive %s packet: %v", recvName, err)
+			device.log.Verbosef("Failed to receive %s packet: %v", recv.PrettyName(), err)
 			if neterr, ok := err.(net.Error); ok && !neterr.Temporary() {
 				return
 			}
@@ -125,114 +200,153 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 		}
 		deathSpiral = 0
 
-		// handle each packet in the batch
-		for i, size := range sizes[:count] {
-			if size < MinMessageSize {
-				continue
+		b.count = count
+		if depth == 0 || inline {
+			// Resume read-ahead on the next burst, after an idle receive.
+			if !start.IsZero() && (size == 1 || count < size) && time.Since(start) >= 5*time.Millisecond {
+				inline = false
 			}
-
-			// check size of packet
-
-			packet := bufsArrs[i][:size]
-			msgType := binary.LittleEndian.Uint32(packet[:4])
-
-			switch msgType {
-
-			// check if transport
-
-			case MessageTransportType:
-
-				// check size
-
-				if len(packet) < MessageTransportSize {
-					continue
-				}
-
-				// lookup key pair
-
-				receiver := binary.LittleEndian.Uint32(
-					packet[MessageTransportOffsetReceiver:MessageTransportOffsetCounter],
-				)
-				value := device.indexTable.Lookup(receiver)
-				keypair := value.keypair
-				if keypair == nil {
-					continue
-				}
-
-				// check keypair expiry
-
-				if time.Since(keypair.created) > RejectAfterTime {
-					continue
-				}
-
-				// create work element
-				peer := value.peer
-				elem := device.GetInboundElement()
-				elem.packet = packet
-				elem.buffer = bufsArrs[i]
-				elem.keypair = keypair
-				elem.endpoint = endpoints[i]
-				elem.counter = 0
-
-				slot := elemsByPeer.slot(peer)
-				if slot.container == nil {
-					slot.container = device.GetInboundElementsContainer()
-					slot.container.Lock()
-				}
-				slot.container.elems = append(slot.container.elems, elem)
-				bufsArrs[i] = device.GetMessageBuffer()
-				bufs[i] = bufsArrs[i][:]
-				continue
-
-			// otherwise it is a fixed size & handshake related packet
-
-			case MessageInitiationType:
-				if len(packet) != MessageInitiationSize {
-					continue
-				}
-
-			case MessageResponseType:
-				if len(packet) != MessageResponseSize {
-					continue
-				}
-
-			case MessageCookieReplyType:
-				if len(packet) != MessageCookieReplySize {
-					continue
-				}
-
-			default:
-				device.log.Verbosef("Received message with unknown type")
-				continue
-			}
-
-			select {
-			case device.queue.handshake.c <- QueueHandshakeElement{
-				msgType:  msgType,
-				buffer:   bufsArrs[i],
-				packet:   packet,
-				endpoint: endpoints[i],
-			}:
-				bufsArrs[i] = device.GetMessageBuffer()
-				bufs[i] = bufsArrs[i][:]
-			default:
-			}
+			process(b)
+			continue
 		}
-		for _, group := range elemsByPeer.groups {
-			peer, elemsContainer := group.peer, group.container
-			if peer.isRunning.Load() {
-				peer.queue.inbound.c <- elemsContainer
-				device.queue.decryption.c <- elemsContainer
-			} else {
-				for _, elem := range elemsContainer.elems {
-					device.PutMessageBuffer(elem.buffer)
-					device.PutInboundElement(elem)
-				}
-				device.PutInboundElementsContainer(elemsContainer)
-			}
+		tail := q.tail.Load()
+		pending := tail - q.head.Load()
+		if pending == 0 && count < size {
+			// No earlier batch owns the peer state. Avoid waking a worker
+			// for sparse traffic.
+			process(b)
+			continue
 		}
-		elemsByPeer.reset()
+		if pending == uint64(depth) {
+			// If the worker has not run yet, drain its backlog ourselves.
+			q.drain(process)
+			process(b)
+			inline = true
+			continue
+		}
+		idx := tail % uint64(depth)
+		b, q.slots[idx] = q.slots[idx], b
+		q.tail.Store(tail + 1)
+		// A queued notification covers every batch published before it is read.
+		select {
+		case q.wake <- struct{}{}:
+		default:
+		}
+		if b == nil {
+			b = device.newReceiveBatch(size)
+		}
 	}
+}
+
+func (device *Device) processIncoming(batch *receiveBatch, elemsByPeer *peerBatches[QueueInboundElementsContainer]) {
+	bufsArrs, bufs, sizes, endpoints, count := batch.buffers, batch.bufs, batch.sizes, batch.endpoints, batch.count
+	// handle each packet in the batch
+	for i, size := range sizes[:count] {
+		if size < MinMessageSize {
+			continue
+		}
+
+		// check size of packet
+
+		packet := bufsArrs[i][:size]
+		msgType := binary.LittleEndian.Uint32(packet[:4])
+
+		switch msgType {
+
+		// check if transport
+
+		case MessageTransportType:
+
+			// check size
+
+			if len(packet) < MessageTransportSize {
+				continue
+			}
+
+			// lookup key pair
+
+			receiver := binary.LittleEndian.Uint32(
+				packet[MessageTransportOffsetReceiver:MessageTransportOffsetCounter],
+			)
+			value := device.indexTable.Lookup(receiver)
+			keypair := value.keypair
+			if keypair == nil {
+				continue
+			}
+
+			// check keypair expiry
+
+			if time.Since(keypair.created) > RejectAfterTime {
+				continue
+			}
+
+			// create work element
+			peer := value.peer
+			elem := device.GetInboundElement()
+			elem.packet = packet
+			elem.buffer = bufsArrs[i]
+			elem.keypair = keypair
+			elem.endpoint = endpoints[i]
+			elem.counter = 0
+
+			slot := elemsByPeer.slot(peer)
+			if slot.container == nil {
+				slot.container = device.GetInboundElementsContainer()
+				slot.container.Lock()
+			}
+			slot.container.elems = append(slot.container.elems, elem)
+			bufsArrs[i] = device.GetMessageBuffer()
+			bufs[i] = bufsArrs[i][:]
+			continue
+
+		// otherwise it is a fixed size & handshake related packet
+
+		case MessageInitiationType:
+			if len(packet) != MessageInitiationSize {
+				continue
+			}
+
+		case MessageResponseType:
+			if len(packet) != MessageResponseSize {
+				continue
+			}
+
+		case MessageCookieReplyType:
+			if len(packet) != MessageCookieReplySize {
+				continue
+			}
+
+		default:
+			device.log.Verbosef("Received message with unknown type")
+			continue
+		}
+
+		select {
+		case device.queue.handshake.c <- QueueHandshakeElement{
+			msgType:  msgType,
+			buffer:   bufsArrs[i],
+			packet:   packet,
+			endpoint: endpoints[i],
+		}:
+			bufsArrs[i] = device.GetMessageBuffer()
+			bufs[i] = bufsArrs[i][:]
+		default:
+		}
+	}
+	for _, group := range elemsByPeer.groups {
+		peer, elemsContainer := group.peer, group.container
+		if peer.isRunning.Load() {
+			peer.queue.inbound.c <- elemsContainer
+			device.queue.decryption.c <- elemsContainer
+		} else {
+			for _, elem := range elemsContainer.elems {
+				device.PutMessageBuffer(elem.buffer)
+				device.PutInboundElement(elem)
+			}
+			device.PutInboundElementsContainer(elemsContainer)
+		}
+	}
+	elemsByPeer.reset()
 }
 
 func (device *Device) RoutineDecryption(id int) {

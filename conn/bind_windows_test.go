@@ -22,7 +22,13 @@ func openWinRing(tb testing.TB, size int) (*WinRingBind, []ReceiveFunc, []Endpoi
 
 func openWinRingQueue(tb testing.TB, size, depth int) (*WinRingBind, []ReceiveFunc, []Endpoint) {
 	tb.Helper()
-	b, err := NewWinRingBindWithQueueSize(size, depth)
+	return openWinRingOptions(tb, WinRingOptions{BatchSize: size, QueueSize: depth})
+}
+
+func openWinRingOptions(tb testing.TB, opts WinRingOptions) (*WinRingBind, []ReceiveFunc, []Endpoint) {
+	tb.Helper()
+	size := opts.BatchSize
+	b, err := NewWinRingBindWithOptions(opts)
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -318,7 +324,7 @@ func BenchmarkWinRingLoopback(b *testing.B) {
 }
 
 func TestWinRingOptions(t *testing.T) {
-	for _, opts := range []WinRingOptions{{BatchSize: 2}, {QueueSize: 63}, {ReceiveBufferSize: -1}, {SendBufferSize: -1}} {
+	for _, opts := range []WinRingOptions{{BatchSize: 2}, {QueueSize: 63}, {ReceiveQueueSize: 63}, {ReceiveQueueSize: 16385}, {ReceiveBatchQueue: -1}, {ReceiveBatchQueue: 65}, {ReceiveBufferSize: -1}, {SendBufferSize: -1}} {
 		if _, err := NewWinRingBindWithOptions(opts); err == nil {
 			t.Errorf("accepted %+v", opts)
 		}
@@ -327,7 +333,7 @@ func TestWinRingOptions(t *testing.T) {
 	if err != nil || b.BatchSize() != 1 {
 		t.Fatalf("defaults: %T, %v", b, err)
 	}
-	opts := WinRingOptions{BatchSize: 32, QueueSize: 128, ReceiveBufferSize: 4 << 20, SendBufferSize: 1 << 20}
+	opts := WinRingOptions{BatchSize: 32, QueueSize: 128, ReceiveQueueSize: 257, ReceiveBufferSize: 4 << 20, SendBufferSize: 1 << 20}
 	b, err = NewWinRingBindWithOptions(opts)
 	if err != nil {
 		t.Fatal(err)
@@ -348,9 +354,52 @@ func TestWinRingOptions(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, s := range []WinRingFamilyStats{stats.IPv4, stats.IPv6} {
-			if s.ReceiveBufferBytes != opts.ReceiveBufferSize || s.SendBufferBytes != opts.SendBufferSize || s.RX.Capacity != opts.QueueSize || s.TX.Capacity != opts.QueueSize {
+			if s.ReceiveBufferBytes != opts.ReceiveBufferSize || s.SendBufferBytes != opts.SendBufferSize || s.RX.Capacity != opts.ReceiveQueueSize || s.TX.Capacity != opts.QueueSize {
 				t.Fatalf("unexpected RIO options after Open: %+v", s)
 			}
+		}
+	}
+}
+
+// Let the sender wrap its smaller ring repeatedly while the reader is
+// stalled. All receives must already be posted before the first Send.
+func TestWinRingReceiveBurst(t *testing.T) {
+	const batch, burst = 8, 512
+	bind, fns, dst := openWinRingOptions(t, WinRingOptions{BatchSize: batch, QueueSize: 64, ReceiveQueueSize: burst})
+	tx, rx := rioBuffers(batch, 1300), rioBuffers(batch, 1300)
+	sizes, eps := make([]int, batch), make([]Endpoint, batch)
+	for family, ep := range dst {
+		host := ep.DstToString()
+		for round := range 3 {
+			for base := 0; base < burst; base += batch {
+				for i, packet := range tx {
+					binary.LittleEndian.PutUint32(packet, uint32(round*burst+base+i))
+				}
+				if err := bind.Send(tx, ep); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var seen [burst]bool
+			for received := 0; received < burst; {
+				n, err := fns[family](rx, sizes, eps)
+				if err != nil || n == 0 {
+					t.Fatalf("%s round %d received %d/%d: %v", host, round, received, burst, err)
+				}
+				for i := range n {
+					id := int(binary.LittleEndian.Uint32(rx[i])) - round*burst
+					if sizes[i] != len(tx[0]) || id < 0 || id >= burst || seen[id] {
+						t.Fatalf("%s round %d invalid packet %d, size %d", host, round, id, sizes[i])
+					}
+					seen[id] = true
+				}
+				received += n
+			}
+		}
+	}
+	stats := bind.Stats()
+	for _, af := range []WinRingFamilyStats{stats.IPv4, stats.IPv6} {
+		if af.RX.Outstanding != burst || af.RX.Completions != 3*burst || af.TX.Capacity != 64 || af.RX.CompletionErrors+af.RX.SubmitErrors+af.RX.DequeueErrors != 0 {
+			t.Fatalf("unexpected burst stats: %+v", af)
 		}
 	}
 }
