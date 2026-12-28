@@ -83,6 +83,9 @@ jobs:
           go test -C baseline -c -tags=wintun_integration -o ../bindings-only.exe ./device
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           go run ./.github/wintunbench
+      - name: Check sender timing independently of tunnel benchmarks
+        if: ${{ !cancelled() && steps.integration.outcome == 'success' && (matrix.suite == 'controlled' || github.event_name == 'pull_request') }}
+        run: ./device.test.exe '-test.run' '^TestUDPProcessSender$' '-test.v' '-test.timeout=30s'
       - name: Measure RIO independently of tunnel benchmark failures
         if: ${{ !cancelled() && steps.integration.outcome == 'success' && github.event_name != 'pull_request' && matrix.suite == 'latency' }}
         run: go test -run '^$' -bench '^BenchmarkWinRingLoopback$' -benchmem -benchtime=1s -count=5 ./conn

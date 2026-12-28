@@ -51,7 +51,7 @@ func TestProcessUDPSender(t *testing.T) {
 		end := min(elapsed, ms)
 		for range end*pps/1000 - max(slot-1, end-2)*pps/1000 {
 			binary.LittleEndian.PutUint64(packet, uint64(sent))
-			binary.LittleEndian.PutUint64(packet[8:], uint64(time.Now().UnixNano()))
+			binary.LittleEndian.PutUint64(packet[8:], uint64(udpTimestamp()))
 			if n, err := c.Write(packet); err != nil || n != size {
 				t.Fatalf("write %d: %v", n, err)
 			}
@@ -59,8 +59,8 @@ func TestProcessUDPSender(t *testing.T) {
 		}
 		slot = end
 	}
-	stop := time.Now()
-	fmt.Println(sent, stop.UnixNano(), stop.Sub(start).Nanoseconds())
+	stop := udpTimestamp()
+	fmt.Println(sent, stop, time.Since(start).Nanoseconds())
 }
 
 type udpTrial struct {
@@ -103,7 +103,7 @@ func measureUDP(tb testing.TB, c net.PacketConn, size, pps, ms int, loopback boo
 	records := make([]record, 0, len(seen))
 	for {
 		n, _, err := c.ReadFrom(buf)
-		now := time.Now().UnixNano()
+		now := udpTimestamp()
 		if os.IsTimeout(err) {
 			break
 		}
@@ -148,7 +148,7 @@ func measureUDP(tb testing.TB, c net.PacketConn, size, pps, ms int, loopback boo
 	return trial
 }
 
-func TestWintunProcessSender(t *testing.T) {
+func TestUDPProcessSender(t *testing.T) {
 	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
