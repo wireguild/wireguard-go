@@ -163,6 +163,9 @@ func (r *runner) compare(title string, rounds []round) {
 			}
 			var parts []string
 			keys := []string{"offered-Mbit/s", "offered-pps", "delivered-pps", "Mbit/s", "process-CPU-%", "CPU-us/echo", "p99-us", "loss-%", "late", "ring-drops", "gvisor-drops", "wintun-drops", "wintun-empty", "wintun-invalid", "rio-rx-failed", "rio-tx-failed"}
+			if strings.HasPrefix(name, "BenchmarkWintunTransport/") {
+				keys = append(keys, "local-rcvbuf", "local-sndbuf", "remote-rcvbuf", "remote-sndbuf", "tx-bind-send", "tx-bind-recv", "rx-bind-send", "rx-bind-recv")
+			}
 			for _, key := range keys {
 				var values, changes []float64
 				for _, group := range paired {
@@ -291,10 +294,6 @@ func (r *runner) replay() {
 }
 
 func main() {
-	master, err := exec.Command("git", "-C", "baseline", "rev-parse", "HEAD").Output()
-	if err != nil {
-		log.Fatal(err)
-	}
 	f, err := os.OpenFile(os.Getenv("GITHUB_STEP_SUMMARY"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
 	if err != nil {
 		log.Fatal(err)
@@ -303,13 +302,23 @@ func main() {
 	if err := os.MkdirAll(r.dir, 0755); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Fprintf(r.summary, "Comparing master %s, master with updated bindings and branch %s.\n\n", strings.TrimSpace(string(master)), os.Getenv("GITHUB_SHA"))
+	if os.Getenv("WINTUN_SUITE") == "transport" {
+		fmt.Fprintf(r.summary, "UDP transport on %s.\n\n", os.Getenv("GITHUB_SHA"))
+	} else {
+		master, err := exec.Command("git", "-C", "baseline", "rev-parse", "HEAD").Output()
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Fprintf(r.summary, "Comparing master %s, master with updated bindings and branch %s.\n\n", strings.TrimSpace(string(master)), os.Getenv("GITHUB_SHA"))
+	}
 	order := [][]string{{"master", "branch"}, {"branch", "master"}}
 	switch os.Getenv("WINTUN_SUITE") {
+	case "transport":
+		r.suite("UDP socket buffers and bind types", "transport", "^BenchmarkWintunTransport$", [][]string{{"branch"}, {"branch"}}, 3, 20)
 	case "controlled":
 		r.suite("Separate Windows sender, one-way latency", "pps", "^BenchmarkWintunPPS$", order, 0, 14)
 		r.suite("Paced duplex UDP", "paced", "^BenchmarkWintunUDP$", order, 3, 24)
-		r.suite("Queue and batch controls", "queues", "^BenchmarkWintunQueues$", [][]string{{"branch"}, {"branch"}}, 3, 16)
+		r.suite("Queue and batch controls", "queues", "^BenchmarkWintunQueues$", [][]string{{"branch"}, {"branch"}}, 3, 18)
 	case "stress":
 		fmt.Fprint(r.summary, "Stage counts follow sent → TUN read → bind send → bind receive → TUN write → delivered. Counts include the drain.\n\n")
 		r.suite("UDP path diagnostics", "stages", "^BenchmarkWintunStages$", order[:1], 3, 6)

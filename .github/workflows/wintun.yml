@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(github.event_name == 'pull_request' && '["latency"]' || '["controlled","stress","latency"]') }}
+        suite: ${{ fromJSON(github.event_name == 'pull_request' && '["latency"]' || '["ring","controlled","stress","latency","transport"]') }}
     env:
       WINTUN_SUITE: ${{ matrix.suite }}
     timeout-minutes: 60
@@ -57,18 +57,25 @@ jobs:
         run: |
           go test -c -tags=wintun_integration -o . ./tun ./device
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./tun.test.exe '-test.run' '^TestWintun' '-test.skip' '^TestWintunReopenAndShutdown$' '-test.v' '-test.timeout=3m'
+          ./tun.test.exe '-test.run' '^TestWintun' '-test.skip' '^TestWintun(ReopenAndShutdown|HandleControls|RingStress)$' '-test.v' '-test.timeout=3m'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./device.test.exe '-test.run' '^TestWintun' '-test.v' '-test.timeout=3m'
+          if ($env:WINTUN_SUITE -eq 'ring') { exit 0 }
+          ./device.test.exe '-test.run' '^TestWintun' '-test.skip' '^TestWintunTransportBuffers$' '-test.v' '-test.timeout=3m'
+      - name: Stress the driver directly without WireGuard
+        if: matrix.suite == 'ring'
+        run: |
+          New-Item -ItemType Directory -Force measurements | Out-Null
+          ./tun.test.exe '-test.run' '^TestWintunRingStress$' '-test.v' '-test.timeout=3m' | Tee-Object measurements/ring.txt
+          exit $LASTEXITCODE
       - name: Check out master for comparison
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && matrix.suite != 'ring' && matrix.suite != 'transport'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: master
           path: baseline
           persist-credentials: false
       - name: Compare stock and configured tunnels on the same runner
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && matrix.suite != 'ring' && matrix.suite != 'transport'
         env:
           GOWORK: 'off'
         run: |
@@ -83,6 +90,12 @@ jobs:
           go test -C baseline -c -tags=wintun_integration -o ../bindings-only.exe ./device
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           go run ./.github/wintunbench
+      - name: Compare UDP transports and socket buffers
+        if: matrix.suite == 'transport'
+        run: |
+          ./device.test.exe '-test.run' '^TestWintunTransportBuffers$' '-test.v' '-test.timeout=1m'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go run ./.github/wintunbench
       - name: Check sender timing independently of tunnel benchmarks
         if: ${{ !cancelled() && steps.integration.outcome == 'success' && (matrix.suite == 'controlled' || github.event_name == 'pull_request') }}
         run: ./device.test.exe '-test.run' '^TestUDPProcessSender$' '-test.v' '-test.timeout=30s'
@@ -91,7 +104,16 @@ jobs:
         run: go test -run '^$' -bench '^BenchmarkWinRingLoopback$' -benchmem -benchtime=1s -count=5 ./conn
       - name: Check Wintun reopen and shutdown in a separate process
         if: ${{ !cancelled() && steps.integration.outcome == 'success' && matrix.suite == 'latency' }}
-        run: ./tun.test.exe '-test.run' '^TestWintunReopenAndShutdown$' '-test.v' '-test.timeout=3m'
+        run: |
+          New-Item -ItemType Directory -Force measurements | Out-Null
+          $failed = 0
+          foreach ($case in 'ReopenAndShutdown','HandleControls/Adapter','HandleControls/Session','HandleControls/MTU') {
+            $pattern = '^TestWintun' + $case.Replace('/', '$/^') + '$'
+            $path = 'measurements/' + $case.Replace('/', '-') + '.txt'
+            ./tun.test.exe '-test.run' $pattern '-test.v' '-test.timeout=5m' | Tee-Object $path
+            if ($LASTEXITCODE) { $failed = 1 }
+          }
+          exit $failed
       - name: Save CPU profiles and raw measurements
         if: always() && github.event_name != 'pull_request'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
