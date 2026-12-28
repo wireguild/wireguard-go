@@ -53,6 +53,8 @@ type NativeTun struct {
 	sendRingDrops atomic.Uint64
 	emptyReads    atomic.Uint64
 	invalidReads  atomic.Uint64
+	restarts      atomic.Uint64
+	restart       func() (wintunSession, windows.Handle, error)
 
 	// Serialize readers so a single SetEvent always wakes the only waiter.
 	// Close takes both locks before freeing the session.
@@ -105,6 +107,9 @@ type WintunOptions struct {
 	// RingCapacity in bytes must be a power of two from 128 KiB to 64 MiB.
 	// Zero selects 8 MiB.
 	RingCapacity uint32
+	// RestartOnInvalidData allows one session replacement per adapter open
+	// if the DLL rejects a receive record. Both queues are discarded.
+	RestartOnInvalidData bool
 	// BatchSize limits each Read to 1 (default), 8, 16, 32 or 64 packets.
 	BatchSize int
 	// SpinDuration limits adaptive spinning at high rates. Zero keeps
@@ -166,14 +171,21 @@ func startWintun(ifname string, opts WintunOptions, openExisting bool) (*NativeT
 		}
 	}
 
-	session, err := wt.StartSession(opts.RingCapacity)
-	if err != nil {
-		return nil, errors.Join(fmt.Errorf("start Wintun session: %w", err), wt.Close())
+	start := func() (wintunSession, windows.Handle, error) {
+		session, err := wt.StartSession(opts.RingCapacity)
+		if err != nil {
+			return nil, 0, fmt.Errorf("start Wintun session: %w", err)
+		}
+		wait := session.ReadWaitEvent()
+		if wait == 0 || wait == windows.InvalidHandle {
+			session.End()
+			return nil, 0, errors.New("invalid Wintun read event")
+		}
+		return session, wait, nil
 	}
-	wait := session.ReadWaitEvent()
-	if wait == 0 || wait == windows.InvalidHandle {
-		session.End()
-		return nil, errors.Join(errors.New("invalid Wintun read event"), wt.Close())
+	session, wait, err := start()
+	if err != nil {
+		return nil, errors.Join(err, wt.Close())
 	}
 	tun := &NativeTun{
 		batchSize: opts.BatchSize, spinDuration: uint64(max(0, opts.SpinDuration)),
@@ -181,6 +193,9 @@ func startWintun(ifname string, opts WintunOptions, openExisting bool) (*NativeT
 		session: session, readWait: wait,
 		events: make(chan Event, 1),
 		mtu:    opts.MTU,
+	}
+	if opts.RestartOnInvalidData {
+		tun.restart = start
 	}
 	if opts.MTU == 0 {
 		tun.mtu = defaultWintunMTU
@@ -204,7 +219,14 @@ func (tun *NativeTun) Events() <-chan Event {
 func (tun *NativeTun) Close() error {
 	tun.closeOnce.Do(func() {
 		tun.closed.Store(true)
-		wakeErr := windows.SetEvent(tun.readWait)
+		// Replacement owns both locks. Release writeMu before waiting for
+		// readMu, since a blocked Read needs this event to make progress.
+		tun.writeMu.Lock()
+		var wakeErr error
+		if tun.session != nil {
+			wakeErr = windows.SetEvent(tun.readWait)
+		}
+		tun.writeMu.Unlock()
 		tun.mtuMu.Lock()
 		tun.stopMonitorLocked()
 		close(tun.events)
@@ -215,7 +237,9 @@ func (tun *NativeTun) Close() error {
 		defer tun.readMu.Unlock()
 		tun.writeMu.Lock()
 		defer tun.writeMu.Unlock()
-		tun.session.End()
+		if tun.session != nil {
+			tun.session.End()
+		}
 		tun.closeErr = wakeErr
 		if tun.wt != nil {
 			tun.closeErr = errors.Join(wakeErr, tun.wt.Close())
@@ -237,17 +261,42 @@ type WintunStats struct {
 	EmptyReads uint64
 	// InvalidReads counts ERROR_INVALID_DATA returned directly by the DLL.
 	InvalidReads uint64
+	// SessionRestarts counts successful replacements after a native error.
+	SessionRestarts uint64
 }
 
 // Stats remains available after Close.
 func (tun *NativeTun) Stats() WintunStats {
-	return WintunStats{SendRingDrops: tun.sendRingDrops.Load(), EmptyReads: tun.emptyReads.Load(), InvalidReads: tun.invalidReads.Load()}
+	return WintunStats{
+		SendRingDrops: tun.sendRingDrops.Load(), EmptyReads: tun.emptyReads.Load(),
+		InvalidReads: tun.invalidReads.Load(), SessionRestarts: tun.restarts.Load(),
+	}
+}
+
+// Called with readMu held. A borrowed event expires with its session.
+func (tun *NativeTun) replaceSession() error {
+	tun.writeMu.Lock()
+	defer tun.writeMu.Unlock()
+	if tun.closed.Load() {
+		return os.ErrClosed
+	}
+	start := tun.restart
+	tun.restart = nil
+	tun.session.End()
+	tun.session, tun.readWait = nil, 0
+	session, wait, err := start()
+	if err != nil {
+		return err
+	}
+	tun.session, tun.readWait = session, wait
+	tun.restarts.Add(1)
+	return nil
 }
 
 func (tun *NativeTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	tun.readMu.Lock()
 	defer tun.readMu.Unlock()
-	if tun.closed.Load() {
+	if tun.closed.Load() || tun.session == nil {
 		return 0, os.ErrClosed
 	}
 	limit := min(len(bufs), tun.batchSize)
@@ -297,7 +346,17 @@ retry:
 			// A failed native read has not advanced the ring. Never retry
 			// it as if the bindings had consumed an empty record.
 			tun.invalidReads.Add(1)
-			return n, fmt.Errorf("WintunReceivePacket DLL rejected ring data after %d packets in batch: %w", n, err)
+			fault := fmt.Errorf("WintunReceivePacket DLL rejected ring data after %d packets in batch: %w", n, err)
+			if tun.restart == nil {
+				return n, fault
+			}
+			if err := tun.replaceSession(); err != nil {
+				return n, errors.Join(fault, fmt.Errorf("replace Wintun session: %w", err))
+			}
+			if n > 0 {
+				return n, nil
+			}
+			goto retry
 		default:
 			var bad *wintun.InvalidPacketSizeError
 			if errors.As(err, &bad) && bad.Size == 0 {
@@ -322,7 +381,7 @@ retry:
 func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
 	tun.writeMu.Lock()
 	defer tun.writeMu.Unlock()
-	if tun.closed.Load() {
+	if tun.closed.Load() || tun.session == nil {
 		return 0, os.ErrClosed
 	}
 

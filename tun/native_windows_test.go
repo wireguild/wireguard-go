@@ -149,7 +149,7 @@ type packetSession struct {
 
 func (s *packetSession) ReceivePacket() ([]byte, error) {
 	if len(s.packets) == 0 {
-		return nil, windows.ERROR_NO_MORE_ITEMS
+		return s.stubSession.ReceivePacket()
 	}
 	p := s.packets[0]
 	s.packets = s.packets[1:]
@@ -286,5 +286,98 @@ func TestWintunPartialBatchFault(t *testing.T) {
 				t.Fatalf("next Read=%d,%v data=%v", n, err, buf)
 			}
 		}
+	}
+}
+
+func TestWintunReplaceSession(t *testing.T) {
+	for _, tc := range []string{"resume", "partial", "repeat", "failed", "close"} {
+		t.Run(tc, func(t *testing.T) {
+			old := &readFaultSession{fault: windows.ERROR_INVALID_DATA, remaining: 1}
+			next := &readFaultSession{fault: windows.ERROR_INVALID_DATA}
+			next.packets = [][]byte{{42}}
+			nic := testNativeTun(t, old)
+			event, err := windows.CreateEvent(nil, 0, 0, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer windows.CloseHandle(event)
+			defer nic.Close()
+			attempts := 0
+			nic.restart = func() (wintunSession, windows.Handle, error) {
+				attempts++
+				if old.ends != 1 || attempts != 1 {
+					t.Fatalf("old ends=%d starts=%d", old.ends, attempts)
+				}
+				if tc == "failed" {
+					return nil, 0, windows.ERROR_ACCESS_DENIED
+				}
+				return next, event, nil
+			}
+			if tc == "partial" {
+				old.before = 1
+				old.packets = [][]byte{{17}}
+				nic.batchSize = 8
+			}
+			if tc == "repeat" {
+				next.remaining = 1
+			}
+			buf := [][]byte{{0}, {0}}
+			read := func() (int, error) { return nic.Read(buf, make([]int, 2), 0) }
+			if tc == "close" {
+				next.packets = nil
+				next.waiting = make(chan struct{}, 1)
+				done := make(chan error, 1)
+				go func() { _, err := read(); done <- err }()
+				select {
+				case <-next.waiting:
+				case <-time.After(3 * time.Second):
+					t.Fatal("reader never reached replacement")
+				}
+				if err := nic.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := <-done; !errors.Is(err, os.ErrClosed) || next.ends != 1 {
+					t.Fatalf("read=%v ends=%d", err, next.ends)
+				}
+				return
+			}
+			n, err := read()
+			if tc == "failed" {
+				if n != 0 || !errors.Is(err, windows.ERROR_ACCESS_DENIED) || !errors.Is(err, windows.ERROR_INVALID_DATA) || nic.Stats().SessionRestarts != 0 {
+					t.Fatalf("read=%d,%v stats=%+v", n, err, nic.Stats())
+				}
+				if _, err := nic.Write(buf, 0); !errors.Is(err, os.ErrClosed) {
+					t.Fatalf("write after failure: %v", err)
+				}
+				if _, err := read(); !errors.Is(err, os.ErrClosed) {
+					t.Fatalf("read after failure: %v", err)
+				}
+				if err := nic.Close(); err != nil || old.ends != 1 {
+					t.Fatalf("close=%v ends=%d", err, old.ends)
+				}
+				return
+			}
+			if nic.Stats().SessionRestarts != 1 || nic.readWait != event {
+				t.Fatalf("replacement stats=%+v event=%v", nic.Stats(), nic.readWait)
+			}
+			if tc == "repeat" {
+				if n != 0 || !errors.Is(err, windows.ERROR_INVALID_DATA) || nic.Stats().InvalidReads != 2 {
+					t.Fatalf("read=%d,%v stats=%+v", n, err, nic.Stats())
+				}
+				return
+			}
+			if tc == "partial" {
+				if n != 1 || err != nil || buf[0][0] != 17 || old.released != 1 {
+					t.Fatalf("partial read=%d,%v data=%v", n, err, buf)
+				}
+				n, err = read()
+			}
+			if n != 1 || err != nil || buf[0][0] != 42 || next.released != 1 {
+				t.Fatalf("read=%d,%v data=%v", n, err, buf)
+			}
+			if _, err := nic.Write(buf[:1], 0); err != nil || len(next.sent) != 1 {
+				t.Fatalf("write after restart: %v, sent=%v", err, next.sent)
+			}
+		})
 	}
 }
