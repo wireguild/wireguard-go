@@ -6,6 +6,7 @@ package device
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -48,14 +49,14 @@ func BenchmarkWintunLoad(b *testing.B) {
 // BenchmarkWintunUDP controls the offered aggregate payload rate. A target
 // above the capacity of the senders will show up as a lower offered-Mbit/s.
 func BenchmarkWintunUDP(b *testing.B) {
-	p := newWintunPair(b, defaultWintun(b), conn.NewDefaultBind())
-	verifyEcho(b, p.echo(b, false))
 	port := uint16(31000)
 	for _, streams := range []int{1, 4} {
 		for _, size := range []int{64, 1300} {
 			for _, mbps := range []int{10, 50, 100, 250, 500, 1000} {
 				name := fmt.Sprintf("duplex/streams=%d/bytes=%d/mbps=%d", streams, size, mbps)
 				b.Run(name, func(b *testing.B) {
+					p := newWintunPair(b, defaultWintun(b), conn.NewDefaultBind())
+					verifyEcho(b, p.echo(b, false))
 					runWintunDuplex(b, p, &port, streams, size, mbps)
 				})
 			}
@@ -71,7 +72,7 @@ func runWintunCase(b *testing.B, p wintunPair, port *uint16, network, direction 
 	runWintunCaseWithGate(b, p, port, network, direction, streams, size, mbps, nil)
 }
 
-func runWintunCaseWithGate(b *testing.B, p wintunPair, port *uint16, network, direction string, streams, size, mbps int, gate func() bool) {
+func runWintunCaseWithGate(b *testing.B, p wintunPair, port *uint16, network, direction string, streams, size, mbps int, gate func(context.Context) error) {
 	if observeLoad != nil {
 		defer observeLoad(b, p)()
 	}
@@ -154,7 +155,7 @@ func loadSockets(b *testing.B, p wintunPair, network string, port uint16) (net.C
 var observeLoad func(*testing.B, wintunPair) func()
 
 type loadFlow struct {
-	backoff                  func() bool
+	backoff                  func(context.Context) error
 	src, dst                 net.Conn
 	tx                       bool // relative to the Windows host
 	issued                   atomic.Uint64
@@ -163,15 +164,9 @@ type loadFlow struct {
 	measured, delivered      uint64 // receiver only, read after drain
 }
 
-func (f *loadFlow) send(stop *atomic.Bool, packet []byte, tcp bool, epoch time.Time, pace udpPacer) error {
+func (f *loadFlow) send(ctx context.Context, stop *atomic.Bool, packet []byte, tcp bool, epoch time.Time, pace udpPacer) error {
 	var credit int64
 	for !stop.Load() {
-		if f.backoff != nil && f.backoff() {
-			// Only the application generator yields. Blocking inside the
-			// stack can prevent its own control traffic from progressing.
-			time.Sleep(100 * time.Microsecond)
-			continue
-		}
 		if pace.mbps != 0 {
 			if credit == 0 {
 				var wait time.Duration
@@ -180,6 +175,14 @@ func (f *loadFlow) send(stop *atomic.Bool, packet []byte, tcp bool, epoch time.T
 				continue
 			}
 			credit--
+		}
+		if f.backoff != nil {
+			if err := f.backoff(ctx); err != nil {
+				if stop.Load() {
+					break
+				}
+				return err
+			}
 		}
 		id := f.issued.Add(1)
 		binary.LittleEndian.PutUint64(packet, id)
@@ -256,6 +259,8 @@ func (f *loadFlow) receive(stop *atomic.Bool, want []byte, tcp bool, ready *sync
 }
 
 func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool, mbps int) {
+	ctx, cancel := context.WithCancel(b.Context())
+	defer cancel()
 	var stop atomic.Bool
 	var epoch time.Time
 	var ready sync.WaitGroup
@@ -267,7 +272,7 @@ func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool, mbps int
 		packet := bytes.Clone(want)
 		pace := newUDPPacer(mbps, size, len(flows), i)
 		go func() { done <- f.receive(&stop, want, tcp, &ready) }()
-		go func() { <-start; done <- f.send(&stop, packet, tcp, epoch, pace) }()
+		go func() { <-start; done <- f.send(ctx, &stop, packet, tcp, epoch, pace) }()
 	}
 
 	// Let all readers reach their first read before any sender can flood the tunnel.
@@ -294,6 +299,7 @@ func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool, mbps int
 		}
 	}
 	stop.Store(true)
+	cancel()
 	cpu = processTime(b) - cpu
 	timeout := time.NewTimer(10 * time.Second)
 	defer timeout.Stop()
@@ -363,12 +369,12 @@ func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool, mbps int
 // The Windows sender has its own Go scheduler. The receiving application
 // stays on the isolated gVisor peer. Each case is a single fixed-duration run.
 func BenchmarkWintunPPS(b *testing.B) {
-	p := newWintunPair(b, defaultWintun(b), conn.NewDefaultBind())
-	verifyEcho(b, p.echo(b, false))
 	port := uint16(32100)
 	for _, size := range []int{64, 1300} {
 		for _, pps := range []int{10000, 25000, 50000, 75000, 100000, 150000, 200000} {
 			b.Run(fmt.Sprintf("bytes=%d/pps=%d", size, pps), func(b *testing.B) {
+				p := newWintunPair(b, defaultWintun(b), conn.NewDefaultBind())
+				verifyEcho(b, p.echo(b, false))
 				port++
 				c, err := p.stack.ListenUDPAddrPort(netip.AddrPortFrom(netip.MustParseAddr("192.0.2.2"), port))
 				checkWindows(b, err)

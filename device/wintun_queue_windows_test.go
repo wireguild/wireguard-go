@@ -5,9 +5,11 @@
 package device
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/wireguild/wireguard-go/conn"
 	"github.com/wireguild/wireguard-go/tun"
@@ -29,21 +31,19 @@ func observeWindowsLoad(b *testing.B, p wintunPair) func() {
 	nic := dev.(*tun.NativeTun)
 	before := nic.Stats()
 	queue := p.stack.OutboundQueueStats()
-	rio, _ := bind.(*conn.WinRingBind)
-	var start conn.WinRingFamilyStats
-	if rio != nil {
-		start = rio.Stats().IPv4
-	}
-	return func() {
-		report := func(n float64, key string) {
-			b.ReportMetric(n, key)
-			if b.Failed() {
-				b.Logf("%s=%g", key, n)
-			}
+	report := func(n float64, key string) {
+		b.ReportMetric(n, key)
+		if b.Failed() {
+			b.Logf("%s=%g", key, n)
 		}
+	}
+	local := observeSocket(bind, "local", report)
+	remote := observeSocket(p.remote.Bind(), "remote", report)
+	return func() {
 		after := nic.Stats()
 		report(float64(after.EmptyReads-before.EmptyReads), "wintun-empty")
 		report(float64(after.InvalidReads-before.InvalidReads), "wintun-invalid")
+		report(float64(after.SessionRestarts-before.SessionRestarts), "wintun-restarts")
 		report(float64(after.SendRingDrops-before.SendRingDrops), "wintun-drops")
 		q := p.stack.OutboundQueueStats()
 		report(float64(q.Dropped-queue.Dropped), "gvisor-drops")
@@ -51,12 +51,36 @@ func observeWindowsLoad(b *testing.B, p wintunPair) func() {
 		if after.InvalidReads > before.InvalidReads {
 			b.Error("native Wintun receive failure")
 		}
+		local()
+		remote()
+	}
+}
+
+func observeSocket(bind conn.Bind, name string, report func(float64, string)) func() {
+	transport, measured := bind.(*transportBind)
+	if measured {
+		bind = transport.Bind
+	} else if name == "local" {
+		name = "rio" // Preserve the existing queue benchmark's metric names.
+	}
+	rio, _ := bind.(*conn.WinRingBind)
+	var start conn.WinRingFamilyStats
+	if rio != nil {
+		start = rio.Stats().IPv4
+	}
+	return func() {
+		if measured {
+			report(float64(transport.receive.Load()), name+"-rcvbuf")
+			report(float64(transport.send.Load()), name+"-sndbuf")
+		}
 		if rio == nil {
 			return
 		}
 		end := rio.Stats().IPv4
-		report(float64(end.ReceiveBufferBytes), "rio-rcvbuf")
-		report(float64(end.SendBufferBytes), "rio-sndbuf")
+		if !measured {
+			report(float64(end.ReceiveBufferBytes), name+"-rcvbuf")
+			report(float64(end.SendBufferBytes), name+"-sndbuf")
+		}
 		record := func(prefix string, a, z conn.WinRingQueueStats) {
 			report(float64(z.Capacity), prefix+"-capacity")
 			report(float64(z.Outstanding), prefix+"-outstanding")
@@ -66,9 +90,11 @@ func observeWindowsLoad(b *testing.B, p wintunPair) func() {
 			report(float64(z.SubmitErrors-a.SubmitErrors), prefix+"-submit-errors")
 			report(float64(z.DequeueErrors-a.DequeueErrors), prefix+"-dequeue-errors")
 			report(float64(z.Waits-a.Waits), prefix+"-waits")
+			report(float64(z.FullBatches-a.FullBatches), prefix+"-full-batches")
+			report(float64(z.Oversized-a.Oversized), prefix+"-oversized")
 		}
-		record("rio-rx", start.RX, end.RX)
-		record("rio-tx", start.TX, end.TX)
+		record(name+"-rx", start.RX, end.RX)
+		record(name+"-tx", start.TX, end.TX)
 	}
 }
 
@@ -77,32 +103,42 @@ func observeWindowsLoad(b *testing.B, p wintunPair) func() {
 func BenchmarkWintunQueues(b *testing.B) {
 	for _, tc := range []struct {
 		queue, batch, depth int
-		gate                bool
+		gate                string
 	}{
-		{1024, 1, 1024, false}, {4096, 1, 1024, false}, {8192, 1, 1024, false}, {16384, 1, 1024, false},
-		{1024, 16, 1024, false}, {1024, 1, 256, false}, {1024, 1, 4096, false}, {1024, 1, 1024, true},
+		{1024, 1, 1024, "off"}, {4096, 1, 1024, "off"}, {8192, 1, 1024, "off"}, {16384, 1, 1024, "off"},
+		{1024, 16, 1024, "off"}, {1024, 1, 256, "off"}, {1024, 1, 4096, "off"},
+		{1024, 1, 1024, "sleep"}, {1024, 1, 1024, "drain"},
 	} {
-		name := fmt.Sprintf("queue=%d/batch=%d/rio=%d/gate=%t", tc.queue, tc.batch, tc.depth, tc.gate)
-		b.Run(name, func(b *testing.B) {
-			bind, err := conn.NewWinRingBindWithQueueSize(1, tc.depth)
-			checkWindows(b, err)
-			if _, ok := bind.(*conn.WinRingBind); !ok {
-				b.Fatal("RIO unavailable")
-			}
-			p := newWintunStackPair(b, defaultWintun(b), bind, nil, func(ips, dns []netip.Addr, mtu int) (tun.Device, *netstack.Net, error) {
-				return netstack.CreateNetTUNWithOptions(ips, dns, mtu, netstack.Options{OutboundQueueSize: tc.queue, BatchSize: tc.batch})
-			})
-			verifyEcho(b, p.echo(b, false))
-			var gate func() bool
-			if tc.gate {
-				gate = func() bool { return p.stack.OutboundQueueStats().Queued >= tc.queue*3/4 }
-			}
-			port := uint16(31000)
-			for _, mbps := range []int{100, 250} {
-				b.Run(fmt.Sprintf("mbps=%d", mbps), func(b *testing.B) {
-					runWintunCaseWithGate(b, p, &port, "udp", "duplex", 4, 64, mbps, gate)
+		for _, mbps := range []int{100, 250} {
+			name := fmt.Sprintf("queue=%d/batch=%d/rio=%d/gate=%s/mbps=%d", tc.queue, tc.batch, tc.depth, tc.gate, mbps)
+			b.Run(name, func(b *testing.B) {
+				bind, err := conn.NewWinRingBindWithQueueSize(1, tc.depth)
+				checkWindows(b, err)
+				if _, ok := bind.(*conn.WinRingBind); !ok {
+					b.Fatal("RIO unavailable")
+				}
+				p := newWintunStackPair(b, defaultWintun(b), bind, nil, func(ips, dns []netip.Addr, mtu int) (tun.Device, *netstack.Net, error) {
+					return netstack.CreateNetTUNWithOptions(ips, dns, mtu, netstack.Options{OutboundQueueSize: tc.queue, BatchSize: tc.batch})
 				})
-			}
-		})
+				verifyEcho(b, p.echo(b, false))
+				var gate func(context.Context) error
+				switch tc.gate {
+				case "sleep":
+					gate = func(ctx context.Context) error {
+						for p.stack.OutboundQueueStats().Queued >= tc.queue*3/4 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+							time.Sleep(100 * time.Microsecond)
+						}
+						return nil
+					}
+				case "drain":
+					gate = p.stack.WaitForOutboundSpace
+				}
+				port := uint16(31000)
+				runWintunCaseWithGate(b, p, &port, "udp", "duplex", 4, 64, mbps, gate)
+			})
+		}
 	}
 }
