@@ -32,8 +32,14 @@ func (t *netTun) Events() <-chan tun.Event {
 }
 
 func (t *netTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
-	if len(bufs) == 0 || len(sizes) == 0 || offset < 0 || offset > len(bufs[0]) {
+	limit := min(t.batchSize, len(bufs))
+	if limit == 0 || len(sizes) < limit || offset < 0 {
 		return 0, os.ErrInvalid
+	}
+	for _, buf := range bufs[:limit] {
+		if offset > len(buf) {
+			return 0, os.ErrInvalid
+		}
 	}
 	// Endpoint.Close wakes pending reads. Read directly from the endpoint
 	// instead of copying each packet to a second queue in a notification.
@@ -41,11 +47,25 @@ func (t *netTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	if pkt == nil {
 		return 0, os.ErrClosed
 	}
-	defer pkt.DecRef()
-	dst := bufs[0][offset:]
-	if len(dst) < pkt.Size() {
-		return 0, io.ErrShortBuffer
+	for i := range limit {
+		if i > 0 {
+			pkt = t.ep.Read()
+			if pkt == nil {
+				return i, nil
+			}
+		}
+		dst := bufs[i][offset:]
+		if len(dst) < pkt.Size() {
+			pkt.DecRef()
+			return i, io.ErrShortBuffer
+		}
+		sizes[i] = copyPacket(dst, pkt)
+		pkt.DecRef()
 	}
+	return limit, nil
+}
+
+func copyPacket(dst []byte, pkt *stack.PacketBuffer) int {
 	views, skip := pkt.AsViewList()
 	n := 0
 	for v := views.Front(); v != nil; v = v.Next() {
@@ -56,8 +76,7 @@ func (t *netTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 		n += copy(dst[n:], v.AsSlice()[skip:])
 		skip = 0
 	}
-	sizes[0] = n
-	return 1, nil
+	return n
 }
 
 func (t *netTun) Write(bufs [][]byte, offset int) (int, error) {
@@ -104,5 +123,5 @@ func (t *netTun) MTU() (int, error) {
 }
 
 func (t *netTun) BatchSize() int {
-	return 1
+	return t.batchSize
 }
