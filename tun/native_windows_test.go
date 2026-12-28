@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wireguild/wintun-go"
 	"golang.org/x/sys/windows"
 )
 
@@ -212,5 +213,78 @@ func TestWintunSendRingDrops(t *testing.T) {
 	}
 	if got := tun.Stats().SendRingDrops; got != 1 {
 		t.Fatalf("SendRingDrops = %d", got)
+	}
+}
+
+type readFaultSession struct {
+	packetSession
+	fault                    error
+	before, remaining, calls int
+}
+
+func (s *readFaultSession) ReceivePacket() ([]byte, error) {
+	s.calls++
+	if s.calls > s.before && s.remaining > 0 {
+		s.remaining--
+		return nil, s.fault
+	}
+	return s.packetSession.ReceivePacket()
+}
+
+func TestWintunReadFaults(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		fault                  error
+		count                  int
+		wantErr                bool
+		wantEmpty, wantInvalid uint64
+	}{
+		{"empty", &wintun.InvalidPacketSizeError{}, 1, false, 1, 0},
+		{"emptyFlood", &wintun.InvalidPacketSizeError{}, 64, true, 64, 0},
+		{"oversized", &wintun.InvalidPacketSizeError{Size: 65536}, 1, true, 0, 0},
+		{"native", windows.ERROR_INVALID_DATA, 1, true, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &readFaultSession{fault: tc.fault, remaining: tc.count}
+			s.packets = [][]byte{{42}}
+			nic := testNativeTun(t, s)
+			buf := [][]byte{{0}}
+			n, err := nic.Read(buf, []int{0}, 0)
+			if tc.wantErr {
+				if n != 0 || !errors.Is(err, tc.fault) || s.calls != tc.count || s.released != 0 {
+					t.Fatalf("Read=%d,%v calls=%d releases=%d", n, err, s.calls, s.released)
+				}
+			} else if n != 1 || err != nil || buf[0][0] != 42 || s.released != 1 {
+				t.Fatalf("Read=%d,%v data=%v releases=%d", n, err, buf, s.released)
+			}
+			if got := nic.Stats(); got.EmptyReads != tc.wantEmpty || got.InvalidReads != tc.wantInvalid {
+				t.Fatalf("stats %+v", got)
+			}
+		})
+	}
+}
+func TestWintunPartialBatchFault(t *testing.T) {
+	for _, fault := range []error{windows.ERROR_INVALID_DATA, &wintun.InvalidPacketSizeError{}} {
+		s := &readFaultSession{fault: fault, before: 1, remaining: 1}
+		s.packets = [][]byte{{42}, {43}}
+		nic := testNativeTun(t, s)
+		nic.batchSize = 8
+		buf := [][]byte{{0}, {0}}
+		n, err := nic.Read(buf, make([]int, 2), 0)
+		if n != 1 || buf[0][0] != 42 || s.released != 1 || s.calls != 2 {
+			t.Fatalf("Read=%d,%v releases=%d calls=%d", n, err, s.released, s.calls)
+		}
+		if fault == windows.ERROR_INVALID_DATA {
+			if !errors.Is(err, fault) {
+				t.Fatalf("missing DLL error: %v", err)
+			}
+		} else {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, err := nic.Read(buf, make([]int, 2), 0); n != 1 || err != nil || buf[0][0] != 43 || s.released != 2 {
+				t.Fatalf("next Read=%d,%v data=%v", n, err, buf)
+			}
+		}
 	}
 }

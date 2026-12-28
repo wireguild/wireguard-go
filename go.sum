@@ -1,7 +1,7 @@
 github.com/google/btree v1.1.3 h1:CVpQJjYgC4VbzxeGVHfvZrv1ctoYCAI8vbl07Fcxlyg=
 github.com/google/btree v1.1.3/go.mod h1:qOPhT0dTNdNzV6Z/lhRX0YXUafgPLFUh+gZMl761Gm4=
-github.com/wireguild/wintun-go v0.1.1-0.20261227222001-04be9af06d5b h1:LOR/3YchgFOvdIt2RGPjNj/Xg/TPIaTR4QWC70LPKU0=
-github.com/wireguild/wintun-go v0.1.1-0.20261227222001-04be9af06d5b/go.mod h1:e4tn1v7h4Jz7FRsGHm8D038U7jL8DczPnpy99Q+jd18=
+github.com/wireguild/wintun-go v0.1.1-0.20261228000357-7e2dc4094da8 h1:uu+9F20TBqE3AwY5O8tPZTbvwejXoL3NUDg3zwlTWFk=
+github.com/wireguild/wintun-go v0.1.1-0.20261228000357-7e2dc4094da8/go.mod h1:e4tn1v7h4Jz7FRsGHm8D038U7jL8DczPnpy99Q+jd18=
 golang.org/x/crypto v0.62.0 h1:fnfBGeDTM7ALeYoo88VbAksoKfWscObCOiUvImAbwZo=
 golang.org/x/crypto v0.62.0/go.mod h1:qywgRrkk8CUzHAezvsBJWGQjrBXHTAgebh8POubonFg=
 golang.org/x/exp v0.0.0-20261221221335-b60be12c2001 h1:3lIWPYDjtq0tNi9p9znXm2uQA+O8wCwfsFJo1YX3iuo=

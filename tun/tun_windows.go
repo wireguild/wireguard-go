@@ -51,6 +51,8 @@ type NativeTun struct {
 	batchSize     int
 	spinDuration  uint64
 	sendRingDrops atomic.Uint64
+	emptyReads    atomic.Uint64
+	invalidReads  atomic.Uint64
 
 	// Serialize readers so a single SetEvent always wakes the only waiter.
 	// Close takes both locks before freeing the session.
@@ -231,11 +233,15 @@ type WintunStats struct {
 	// SendRingDrops counts packets consumed by Write but discarded when
 	// the send ring was full. Write continues with the remaining packets.
 	SendRingDrops uint64
+	// EmptyReads counts zero-length records released by the bindings.
+	EmptyReads uint64
+	// InvalidReads counts ERROR_INVALID_DATA returned directly by the DLL.
+	InvalidReads uint64
 }
 
 // Stats remains available after Close.
 func (tun *NativeTun) Stats() WintunStats {
-	return WintunStats{SendRingDrops: tun.sendRingDrops.Load()}
+	return WintunStats{SendRingDrops: tun.sendRingDrops.Load(), EmptyReads: tun.emptyReads.Load(), InvalidReads: tun.invalidReads.Load()}
 }
 
 func (tun *NativeTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
@@ -248,7 +254,7 @@ func (tun *NativeTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) 
 	if limit == 0 || len(sizes) < limit || offset < 0 {
 		return 0, os.ErrInvalid
 	}
-	n := 0
+	n, empty := 0, 0
 retry:
 	start := nanotime()
 	shouldSpin := tun.spinDuration != 0 && tun.rate.current.Load() >= spinloopRateThreshold && uint64(start-tun.rate.nextStartTime.Load()) <= rateMeasurementGranularity*2
@@ -262,6 +268,7 @@ retry:
 		packet, err := tun.session.ReceivePacket()
 		switch err {
 		case nil:
+			empty = 0
 			if len(packet) > len(bufs[n])-offset {
 				tun.session.ReleaseReceivePacket(packet)
 				return n, io.ErrShortBuffer
@@ -271,6 +278,7 @@ retry:
 			tun.rate.update(uint64(sizes[n]))
 			n++
 		case windows.ERROR_NO_MORE_ITEMS:
+			empty = 0
 			// Wait only for the first packet. Return a partial batch immediately.
 			if n > 0 {
 				return n, nil
@@ -286,8 +294,25 @@ retry:
 		case windows.ERROR_HANDLE_EOF:
 			return n, os.ErrClosed
 		case windows.ERROR_INVALID_DATA:
-			return n, errors.New("Wintun send ring corrupt")
+			// A failed native read has not advanced the ring. Never retry
+			// it as if the bindings had consumed an empty record.
+			tun.invalidReads.Add(1)
+			return n, fmt.Errorf("WintunReceivePacket DLL rejected ring data after %d packets in batch: %w", n, err)
 		default:
+			var bad *wintun.InvalidPacketSizeError
+			if errors.As(err, &bad) && bad.Size == 0 {
+				// The bindings already released this record. Return any
+				// good packets promptly and bound a stream of empty records.
+				tun.emptyReads.Add(1)
+				if n != 0 {
+					return n, nil
+				}
+				empty++
+				if empty < 64 {
+					continue
+				}
+				return 0, fmt.Errorf("%d consecutive empty Wintun records: %w", empty, err)
+			}
 			return n, fmt.Errorf("read Wintun packet: %w", err)
 		}
 	}

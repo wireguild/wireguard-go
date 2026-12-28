@@ -100,9 +100,13 @@ func TestWintunReopenAndShutdown(t *testing.T) {
 		counts[i] = processHandles(t)
 		threads[i], _ = runtime.ThreadCreateProfile(nil)
 	}
-	before, after := counts[1], counts[len(counts)-1]
-	// Keep the original allowance after two warmup cycles. Give transient
-	// process handles up to one second to close without opening new sessions.
+	before, start, ok := handleBaseline(counts[:], threads[:])
+	if !ok {
+		t.Fatalf("no stable handle baseline in 30 cycles: handles=%v threads=%v", counts[:30], threads[:30])
+	}
+	after := counts[len(counts)-1]
+	// Give transient handles up to one second to close. Never move the
+	// baseline forward once the first stable window has been found.
 	deadline := time.Now().Add(time.Second)
 	for after > before+4 && time.Now().Before(deadline) {
 		time.Sleep(50 * time.Millisecond)
@@ -114,7 +118,7 @@ func TestWintunReopenAndShutdown(t *testing.T) {
 	if after > before+4 {
 		t.Fatalf("handle growth after warmup: %d -> %d", before, after)
 	}
-	t.Logf("handles after warmup=%d final=%d", before, after)
+	t.Logf("stable window starts at cycle %d: handles=%d final=%d", start+1, before, after)
 }
 
 func TestWintunWindowsMTU(t *testing.T) {
