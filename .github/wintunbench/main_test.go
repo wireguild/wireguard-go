@@ -59,3 +59,21 @@ func TestMissingBenchmarks(t *testing.T) {
 		}
 	}
 }
+
+func TestPPSRequiresCompleteLowLossRounds(t *testing.T) {
+	var out bytes.Buffer
+	r := runner{summary: &out}
+	var rounds []round
+	for _, loss := range []float64{0, 0.01} {
+		rows := results{
+			"BenchmarkWintunPPS/bytes=64/pps=10000": {{"delivered-pps": 9800, "loss-%": 0.009, "p99-us": 420}},
+			"BenchmarkWintunPPS/bytes=64/pps=25000": {{"delivered-pps": 22000, "loss-%": loss, "p99-us": 990}},
+			"BenchmarkWintunPPS/bytes=64/pps=50000": {{"delivered-pps": 35000, "p99-us": 600}},
+		}
+		rounds = append(rounds, round{"branch": rows})
+	}
+	r.reportPPS(rounds)
+	if !strings.Contains(out.String(), "9800 delivered packets/s (target 10000)") || strings.Contains(out.String(), "22000 delivered") {
+		t.Fatal(out.String())
+	}
+}

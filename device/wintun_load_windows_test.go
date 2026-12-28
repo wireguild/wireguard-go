@@ -21,8 +21,6 @@ import (
 
 // Use only APIs available on the pre-batching baseline.
 func BenchmarkWintunLoad(b *testing.B) {
-	p := newWintunPair(b, defaultWintun(b), conn.NewDefaultBind())
-	verifyEcho(b, p.echo(b, false))
 	// Fresh ports isolate late UDP packets and avoid TCP TIME_WAIT conflicts.
 	port := uint16(31000)
 	for _, network := range []string{"udp", "tcp"} {
@@ -35,6 +33,10 @@ func BenchmarkWintunLoad(b *testing.B) {
 				for _, size := range sizes {
 					name := fmt.Sprintf("%s/%s/streams=%d/bytes=%d", network, direction, streams, size)
 					b.Run(name, func(b *testing.B) {
+						// A terminal read failure closes the adapter. Keep it
+						// from invalidating subsequent UDP and TCP cases.
+						p := newWintunPair(b, defaultWintun(b), conn.NewDefaultBind())
+						verifyEcho(b, p.echo(b, false))
 						runWintunCase(b, p, &port, network, direction, streams, size, 0)
 					})
 				}
@@ -66,6 +68,13 @@ func runWintunDuplex(b *testing.B, p wintunPair, port *uint16, streams, size, mb
 }
 
 func runWintunCase(b *testing.B, p wintunPair, port *uint16, network, direction string, streams, size, mbps int) {
+	runWintunCaseWithGate(b, p, port, network, direction, streams, size, mbps, nil)
+}
+
+func runWintunCaseWithGate(b *testing.B, p wintunPair, port *uint16, network, direction string, streams, size, mbps int, gate func() bool) {
+	if observeLoad != nil {
+		defer observeLoad(b, p)()
+	}
 	var flows []*loadFlow
 	for range streams {
 		client, server := loadSockets(b, p, network, *port)
@@ -74,7 +83,7 @@ func runWintunCase(b *testing.B, p wintunPair, port *uint16, network, direction 
 			flows = append(flows, &loadFlow{src: client, dst: server, tx: true})
 		}
 		if direction != "send" {
-			flows = append(flows, &loadFlow{src: server, dst: client})
+			flows = append(flows, &loadFlow{src: server, dst: client, backoff: gate})
 		}
 	}
 	// Arm the diagnostic peer only after the socket warmups. Its link
@@ -141,7 +150,11 @@ func loadSockets(b *testing.B, p wintunPair, network string, port uint16) (net.C
 	return client, server
 }
 
+// Optional diagnostics for branches exposing native queue counters.
+var observeLoad func(*testing.B, wintunPair) func()
+
 type loadFlow struct {
+	backoff                  func() bool
 	src, dst                 net.Conn
 	tx                       bool // relative to the Windows host
 	issued                   atomic.Uint64
@@ -153,6 +166,12 @@ type loadFlow struct {
 func (f *loadFlow) send(stop *atomic.Bool, packet []byte, tcp bool, epoch time.Time, pace udpPacer) error {
 	var credit int64
 	for !stop.Load() {
+		if f.backoff != nil && f.backoff() {
+			// Only the application generator yields. Blocking inside the
+			// stack can prevent its own control traffic from progressing.
+			time.Sleep(100 * time.Microsecond)
+			continue
+		}
 		if pace.mbps != 0 {
 			if credit == 0 {
 				var wait time.Duration
@@ -339,4 +358,35 @@ func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool, mbps int
 	}
 	b.ReportMetric(float64(processWorkingSet(b))/(1<<20), "working-set-MiB")
 	b.ReportMetric(100*cpu.Seconds()/b.Elapsed().Seconds(), "process-CPU-%")
+}
+
+// The Windows sender has its own Go scheduler. The receiving application
+// stays on the isolated gVisor peer. Each case is a single fixed-duration run.
+func BenchmarkWintunPPS(b *testing.B) {
+	p := newWintunPair(b, defaultWintun(b), conn.NewDefaultBind())
+	verifyEcho(b, p.echo(b, false))
+	port := uint16(32100)
+	for _, size := range []int{64, 1300} {
+		for _, pps := range []int{10000, 25000, 50000, 75000, 100000, 150000, 200000} {
+			b.Run(fmt.Sprintf("bytes=%d/pps=%d", size, pps), func(b *testing.B) {
+				port++
+				c, err := p.stack.ListenUDPAddrPort(netip.AddrPortFrom(netip.MustParseAddr("192.0.2.2"), port))
+				checkWindows(b, err)
+				defer c.Close()
+				if observeLoad != nil {
+					defer observeLoad(b, p)()
+				}
+				if b.N != 1 {
+					b.Fatal("PPS trials require -benchtime=1x")
+				}
+				t := measureUDP(b, c, size, pps, 3000, false)
+				b.ReportMetric(float64(t.sent)/t.seconds, "offered-pps")
+				b.ReportMetric(float64(t.received)/t.seconds, "delivered-pps")
+				b.ReportMetric(float64(t.received*size*8)/1e6/t.seconds, "Mbit/s")
+				b.ReportMetric(float64(t.late), "late")
+				b.ReportMetric(100*float64(t.sent-t.received-t.late)/float64(t.sent), "loss-%")
+				b.ReportMetric(t.p99, "p99-us")
+			})
+		}
+	}
 }

@@ -17,6 +17,16 @@ import (
 var readRingDrops func(tun.Device) uint64
 
 func BenchmarkWintunStages(b *testing.B) {
+	for _, mbps := range []int{10, 100, 0} {
+		for _, size := range []int{64, 1300} {
+			b.Run(fmt.Sprintf("mbps=%d/bytes=%d", mbps, size), func(b *testing.B) {
+				benchmarkWintunStages(b, size, mbps)
+			})
+		}
+	}
+}
+
+func benchmarkWintunStages(b *testing.B, size, mbps int) {
 	const streams = 4
 	var tx, rx atomic.Pointer[stagePath]
 	nic := defaultWintun(b)
@@ -28,27 +38,21 @@ func BenchmarkWintunStages(b *testing.B) {
 		})
 	verifyEcho(b, p.echo(b, false))
 	port := uint16(31000)
-	for _, mbps := range []int{10, 100, 0} {
-		for _, size := range []int{64, 1300} {
-			b.Run(fmt.Sprintf("mbps=%d/bytes=%d", mbps, size), func(b *testing.B) {
-				tx.Store(newStagePath(size, port, streams, true))
-				rx.Store(newStagePath(size, port, streams, false))
-				if readRingDrops != nil {
-					before := readRingDrops(nic)
-					defer func() {
-						drops := readRingDrops(nic) - before
-						b.ReportMetric(float64(drops), "rx-ring-drops")
-						if b.Failed() {
-							b.Logf("rx-ring-drops=%d", drops)
-						}
-					}()
-				}
-				defer func() {
-					tx.Swap(nil).report(b, "tx")
-					rx.Swap(nil).report(b, "rx")
-				}()
-				runWintunDuplex(b, p, &port, streams, size, mbps)
-			})
-		}
+	tx.Store(newStagePath(size, port, streams, true))
+	rx.Store(newStagePath(size, port, streams, false))
+	if readRingDrops != nil {
+		before := readRingDrops(nic)
+		defer func() {
+			drops := readRingDrops(nic) - before
+			b.ReportMetric(float64(drops), "rx-ring-drops")
+			if b.Failed() {
+				b.Logf("rx-ring-drops=%d", drops)
+			}
+		}()
 	}
+	defer func() {
+		tx.Swap(nil).report(b, "tx")
+		rx.Swap(nil).report(b, "rx")
+	}()
+	runWintunDuplex(b, p, &port, streams, size, mbps)
 }

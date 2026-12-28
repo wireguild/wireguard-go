@@ -53,6 +53,13 @@ func newWintunPair(tb testing.TB, nic tun.Device, bind conn.Bind) wintunPair {
 
 func newWintunPairWithRemote(tb testing.TB, nic tun.Device, bind conn.Bind, wrap func(tun.Device, conn.Bind) (tun.Device, conn.Bind)) wintunPair {
 	tb.Helper()
+	return newWintunStackPair(tb, nic, bind, wrap, netstack.CreateNetTUN)
+}
+
+type stackFactory func([]netip.Addr, []netip.Addr, int) (tun.Device, *netstack.Net, error)
+
+func newWintunStackPair(tb testing.TB, nic tun.Device, bind conn.Bind, wrap func(tun.Device, conn.Bind) (tun.Device, conn.Bind), create stackFactory) wintunPair {
+	tb.Helper()
 	local := NewDevice(nic, bind, NewLogger(LogLevelError, "local: "))
 	tb.Cleanup(local.Close)
 	name, err := nic.Name()
@@ -76,7 +83,7 @@ foreach ($ip in '192.0.2.1', '2001:db8:fe::1') {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		tb.Fatalf("configure Wintun: %v: %s", err, out)
 	}
-	dev, stack, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("2001:db8:fe::2")}, nil, 1420)
+	dev, stack, err := create([]netip.Addr{netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("2001:db8:fe::2")}, nil, 1420)
 	checkWindows(tb, err)
 	remoteBind := conn.NewStdNetBind()
 	if wrap != nil {

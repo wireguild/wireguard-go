@@ -65,12 +65,12 @@ func BenchmarkWintunBatch(b *testing.B) {
 func BenchmarkWintunBatchLoad(b *testing.B) {
 	for _, batch := range []int{1, 8, 16, 32, 64} {
 		b.Run(fmt.Sprintf("batch=%d", batch), func(b *testing.B) {
-			p, nic := configuredPair(b, tun.WintunOptions{BatchSize: batch, RingCapacity: 8 << 20, MTU: 1420})
-			verifyEcho(b, p.echo(b, false))
 			port := uint16(31000)
 			for _, mbps := range []int{50, 0} {
 				for _, size := range []int{64, 1300} {
 					b.Run(fmt.Sprintf("bytes=%d/mbps=%d", size, mbps), func(b *testing.B) {
+						p, nic := configuredPair(b, tun.WintunOptions{BatchSize: batch, RingCapacity: 8 << 20, MTU: 1420})
+						verifyEcho(b, p.echo(b, false))
 						before := nic.Stats().SendRingDrops
 						runWintunDuplex(b, p, &port, 4, size, mbps)
 						b.ReportMetric(float64(nic.Stats().SendRingDrops-before), "ring-drops")

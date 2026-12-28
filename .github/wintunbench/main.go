@@ -100,6 +100,9 @@ func (r *runner) run(build, pattern, label string, seconds, expected, count int,
 		return nil
 	}
 	args := []string{"-test.run=^$", "-test.bench=" + pattern, "-test.benchmem", fmt.Sprintf("-test.benchtime=%ds", seconds), fmt.Sprintf("-test.count=%d", count), "-test.timeout=15m"}
+	if seconds == 0 {
+		args[3] = "-test.benchtime=1x"
+	}
 	if profile {
 		args = append(args, "-test.cpuprofile="+path+".pprof")
 	}
@@ -159,7 +162,7 @@ func (r *runner) compare(title string, rounds []round) {
 				continue
 			}
 			var parts []string
-			keys := []string{"offered-Mbit/s", "Mbit/s", "process-CPU-%", "CPU-us/echo", "p99-us", "loss-%", "late", "ring-drops"}
+			keys := []string{"offered-Mbit/s", "offered-pps", "delivered-pps", "Mbit/s", "process-CPU-%", "CPU-us/echo", "p99-us", "loss-%", "late", "ring-drops", "gvisor-drops", "wintun-drops", "wintun-empty", "wintun-invalid", "rio-rx-failed", "rio-tx-failed"}
 			for _, key := range keys {
 				var values, changes []float64
 				for _, group := range paired {
@@ -218,6 +221,50 @@ func (r *runner) suite(title, label, pattern string, orders [][]string, seconds,
 		rounds = append(rounds, group)
 	}
 	r.compare(title, rounds)
+	if label == "pps" {
+		r.reportPPS(rounds)
+	}
+}
+
+// Rank actual on-time throughput. A requested rate may exceed the capacity
+// of the sender. Require loss below the limit in both independent rounds.
+func (r *runner) reportPPS(rounds []round) {
+	fmt.Fprint(r.summary, "### Highest measured delivery below 0.01% loss in every round\n\n")
+	for _, build := range []string{"master", "branch"} {
+		for _, size := range []int{64, 1300} {
+			best, delay := 0.0, 0.0
+			target := 0
+			for name := range rounds[0][build] {
+				var bytes, pps int
+				if _, err := fmt.Sscanf(name, "BenchmarkWintunPPS/bytes=%d/pps=%d", &bytes, &pps); err != nil || bytes != size {
+					continue
+				}
+				var rates, latencies []float64
+				for _, group := range rounds {
+					samples := group[build][name]
+					if len(samples) != 1 {
+						break
+					}
+					m := samples[0]
+					loss, ok := m["loss-%"]
+					if !ok || loss >= 0.01 || m["delivered-pps"] <= 0 || m["p99-us"] <= 0 {
+						break
+					}
+					rates = append(rates, m["delivered-pps"])
+					latencies = append(latencies, m["p99-us"])
+				}
+				if len(rates) == len(rounds) && median(rates) > best {
+					best, delay, target = median(rates), median(latencies), pps
+				}
+			}
+			if best == 0 {
+				fmt.Fprintf(r.summary, "- %s, %d bytes — no qualifying trial\n", build, size)
+				continue
+			}
+			fmt.Fprintf(r.summary, "- %s, %d bytes — %.0f delivered packets/s (target %d), %.2f Mbit/s, median p99 %.0f µs\n", build, size, best, target, best*float64(size)*8/1e6, delay)
+		}
+	}
+	fmt.Fprintln(r.summary)
 }
 
 func (r *runner) replay() {
@@ -258,19 +305,28 @@ func main() {
 	}
 	fmt.Fprintf(r.summary, "Comparing master %s, master with updated bindings and branch %s.\n\n", strings.TrimSpace(string(master)), os.Getenv("GITHUB_SHA"))
 	order := [][]string{{"master", "branch"}, {"branch", "master"}}
-	r.suite("Paced duplex UDP", "paced", "^BenchmarkWintunUDP$", order, 3, 24)
-	fmt.Fprint(r.summary, "Stage counts follow sent → TUN read → bind send → bind receive → TUN write → delivered. Counts include the drain.\n\n")
-	r.suite("UDP path diagnostics", "stages", "^BenchmarkWintunStages$", order[:1], 3, 6)
-	r.suite("Unpaced UDP and TCP", "load", "^BenchmarkWintunLoad$", slices.Repeat(order, 2), 3, 18)
-	r.suite("Duplex UDP by batch size", "batch-load", "^BenchmarkWintunBatchLoad$", [][]string{{"branch"}, {"branch"}}, 3, 20)
-	// Cover all six execution orders to balance run order effects.
-	echo := [][]string{{"master", "bindings", "branch"}, {"master", "branch", "bindings"}, {"bindings", "master", "branch"}, {"bindings", "branch", "master"}, {"branch", "master", "bindings"}, {"branch", "bindings", "master"}}
-	r.suite("Default tunnel", "echo", "^BenchmarkWintunBaseline$", echo, 4, 2)
-	for _, build := range echo[0] {
-		r.run(build, "^BenchmarkWintunBaseline$/^bytes=1300$", "profile", 10, 1, 1, true)
+	switch os.Getenv("WINTUN_SUITE") {
+	case "controlled":
+		r.suite("Separate Windows sender, one-way latency", "pps", "^BenchmarkWintunPPS$", order, 0, 14)
+		r.suite("Paced duplex UDP", "paced", "^BenchmarkWintunUDP$", order, 3, 24)
+		r.suite("Queue and batch controls", "queues", "^BenchmarkWintunQueues$", [][]string{{"branch"}, {"branch"}}, 3, 16)
+	case "stress":
+		fmt.Fprint(r.summary, "Stage counts follow sent → TUN read → bind send → bind receive → TUN write → delivered. Counts include the drain.\n\n")
+		r.suite("UDP path diagnostics", "stages", "^BenchmarkWintunStages$", order[:1], 3, 6)
+		r.suite("Unpaced UDP and TCP", "load", "^BenchmarkWintunLoad$", slices.Repeat(order, 2), 3, 18)
+		r.suite("Duplex UDP by batch size", "batch-load", "^BenchmarkWintunBatchLoad$", [][]string{{"branch"}, {"branch"}}, 3, 20)
+	case "latency":
+		// Cover all six execution orders to balance run order effects.
+		echo := [][]string{{"master", "bindings", "branch"}, {"master", "branch", "bindings"}, {"bindings", "master", "branch"}, {"bindings", "branch", "master"}, {"branch", "master", "bindings"}, {"branch", "bindings", "master"}}
+		r.suite("Default tunnel", "echo", "^BenchmarkWintunBaseline$", echo, 4, 2)
+		for _, build := range echo[0] {
+			r.run(build, "^BenchmarkWintunBaseline$/^bytes=1300$", "profile", 10, 1, 1, true)
+		}
+		r.replay()
+		r.run("branch", "^BenchmarkWintunBatch$", "matrix", 4, 18, 5, false)
+	default:
+		log.Fatal("WINTUN_SUITE must be controlled, stress or latency")
 	}
-	r.replay()
-	r.run("branch", "^BenchmarkWintunBatch$", "matrix", 4, 18, 5, false)
 	if len(r.failures) > 0 {
 		fmt.Fprint(r.summary, "### Failed or incomplete benchmarks\n\n- ", strings.Join(r.failures, "\n- "), "\n")
 	}
