@@ -302,7 +302,7 @@ func TestUpDown(t *testing.T) {
 	const itrials = 50
 	const otrials = 10
 
-	for range otrials {
+	for n := 0; n < otrials; n++ {
 		pair := genTestPair(t, false)
 		for i := range pair {
 			for k := range pair[i].dev.peers.keyMap {
@@ -314,7 +314,7 @@ func TestUpDown(t *testing.T) {
 		for i := range pair {
 			go func(d *Device) {
 				defer wg.Done()
-				for range itrials {
+				for i := 0; i < itrials; i++ {
 					if err := d.Up(); err != nil {
 						t.Errorf("failed up bring up device: %v", err)
 					}
@@ -393,7 +393,7 @@ func TestConcurrencySafety(t *testing.T) {
 			"public_key", hex.EncodeToString(pub[:]),
 			"persistent_keepalive_interval", "1",
 		)
-		for range 1000 {
+		for i := 0; i < 1000; i++ {
 			applyCfg(cfg)
 		}
 	})
@@ -409,7 +409,7 @@ func TestConcurrencySafety(t *testing.T) {
 		// other state gets reset, which can cause handshake failures like
 		// "Received packet with invalid mac1".
 		const iters = 1
-		for range iters {
+		for i := 0; i < iters; i++ {
 			applyCfg(bad)
 			applyCfg(good)
 		}
@@ -418,7 +418,7 @@ func TestConcurrencySafety(t *testing.T) {
 	// Perform bind updates and keepalive sends concurrently with tunnel use.
 	t.Run("bindUpdate and keepalive", func(t *testing.T) {
 		const iters = 10
-		for range iters {
+		for i := 0; i < iters; i++ {
 			for _, peer := range pair {
 				peer.dev.BindUpdate()
 				peer.dev.SendKeepalivesToPeersWithCurrentKeypair()
@@ -455,7 +455,9 @@ func BenchmarkThroughput(b *testing.B) {
 	var recv atomic.Uint64
 	var elapsed time.Duration
 	var wg sync.WaitGroup
-	wg.Go(func() {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
 		var start time.Time
 		for {
 			<-pair[0].tun.Inbound
@@ -469,7 +471,7 @@ func BenchmarkThroughput(b *testing.B) {
 				return
 			}
 		}
-	})
+	}()
 
 	// Send packets as fast as we can until we've received enough.
 	ping := tuntest.Ping(pair[0].ip, pair[1].ip)
@@ -510,7 +512,7 @@ func goroutineLeakCheck(t *testing.T) {
 			return
 		}
 		// Give goroutines time to exit, if they need it.
-		for range 10000 {
+		for i := 0; i < 10000; i++ {
 			if runtime.NumGoroutine() <= startGoroutines {
 				return
 			}

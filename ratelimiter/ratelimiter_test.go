@@ -32,7 +32,7 @@ func TestRatelimiter(t *testing.T) {
 		)
 	}
 
-	for range packetsBurstable {
+	for i := 0; i < packetsBurstable; i++ {
 		add(result{
 			allowed: true,
 			text:    "initial burst",
