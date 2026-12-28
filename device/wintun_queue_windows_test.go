@@ -57,6 +57,9 @@ func observeWindowsLoad(b *testing.B, p wintunPair) func() {
 }
 
 func observeSocket(bind conn.Bind, name string, report func(float64, string)) func() {
+	if wrapped, ok := bind.(stageBind); ok {
+		bind = wrapped.Bind
+	}
 	transport, measured := bind.(*transportBind)
 	if measured {
 		bind = transport.Bind
@@ -137,7 +140,7 @@ func BenchmarkWintunQueues(b *testing.B) {
 					gate = p.stack.WaitForOutboundSpace
 				}
 				port := uint16(31000)
-				runWintunCaseWithGate(b, p, &port, "udp", "duplex", 4, 64, mbps, gate)
+				runWithSchedule(b, p, &port, "udp", "duplex", 4, 64, mbps, loadSchedule{wait: gate})
 			})
 		}
 	}

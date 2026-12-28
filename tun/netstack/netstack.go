@@ -14,6 +14,7 @@ import (
 
 	"github.com/wireguild/wireguard-go/tun"
 
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
@@ -47,7 +48,7 @@ func CreateNetTUN(localAddresses, dnsServers []netip.Addr, mtu int) (device tun.
 	return CreateNetTUNWithOptions(localAddresses, dnsServers, mtu, Options{})
 }
 
-// Options configures the link from the IP stack to the TUN reader.
+// Options configures the TUN link and socket buffering.
 type Options struct {
 	// OutboundQueueSize limits queued packets to 1..65536 (zero selects 1024).
 	// Larger queues absorb longer bursts at the cost of memory and latency.
@@ -55,6 +56,9 @@ type Options struct {
 	// BatchSize limits packets per TUN read to 1..128 (zero selects 1).
 	// Reads wait only for the first packet.
 	BatchSize int
+	// ReceiveBufferSize sets the per-socket receive buffer in bytes for
+	// non-TCP sockets, including UDP. Zero keeps the gVisor default.
+	ReceiveBufferSize int
 }
 
 // CreateNetTUNWithOptions is like CreateNetTUN with configurable link buffering.
@@ -81,8 +85,8 @@ func CreateNetTUNWithOptions(localAddresses, dnsServers []netip.Addr, mtu int, o
 			stack:      stack.New(opts),
 			dnsServers: slices.Clone(dnsServers),
 			ep: &outboundEndpoint{
-				Endpoint: channel.New(options.OutboundQueueSize, uint32(mtu), ""),
-				capacity: options.OutboundQueueSize,
+				Endpoint: channel.New(0, uint32(mtu), ""),
+				queue:    make(chan buffer.Buffer, options.OutboundQueueSize),
 			},
 		},
 		batchSize: options.BatchSize,
@@ -94,6 +98,11 @@ func CreateNetTUNWithOptions(localAddresses, dnsServers []netip.Addr, mtu int, o
 			dev.Close()
 		}
 	}()
+	if options.ReceiveBufferSize != 0 {
+		if _, err := dev.configureReceiveBuffer(options.ReceiveBufferSize); err != nil {
+			return nil, nil, err
+		}
+	}
 	sackEnabledOpt := tcpip.TCPSACKEnabled(true)
 	tcpipErr := dev.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &sackEnabledOpt)
 	if tcpipErr != nil {
@@ -132,4 +141,18 @@ func CreateNetTUNWithOptions(localAddresses, dnsServers []netip.Addr, mtu int, o
 
 	dev.events <- tun.EventUp
 	return dev, dev.Net, nil
+}
+
+func (n *Net) configureReceiveBuffer(size int) (int, error) {
+	var limits tcpip.ReceiveBufferSizeOption
+	if err := n.stack.Option(&limits); err != nil {
+		return 0, fmt.Errorf("get receive buffer limits: %v", err)
+	}
+	if size != 0 {
+		limits.Default = size
+		if err := n.stack.SetOption(limits); err != nil {
+			return 0, fmt.Errorf("configure receive buffer: %v", err)
+		}
+	}
+	return limits.Default, nil
 }

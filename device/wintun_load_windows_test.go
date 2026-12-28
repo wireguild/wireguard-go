@@ -12,12 +12,18 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
+	"runtime"
+	"runtime/pprof"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/wireguild/wireguard-go/conn"
+	"github.com/wireguild/wireguard-go/tun"
+	"github.com/wireguild/wireguard-go/udpflow"
+	"golang.org/x/sys/windows"
 )
 
 // Use only APIs available on the pre-batching baseline.
@@ -69,27 +75,68 @@ func runWintunDuplex(b *testing.B, p wintunPair, port *uint16, streams, size, mb
 }
 
 func runWintunCase(b *testing.B, p wintunPair, port *uint16, network, direction string, streams, size, mbps int) {
-	runWintunCaseWithGate(b, p, port, network, direction, streams, size, mbps, nil)
+	runWithSchedule(b, p, port, network, direction, streams, size, mbps, defaultLoadSchedule(network, mbps))
 }
 
-func runWintunCaseWithGate(b *testing.B, p wintunPair, port *uint16, network, direction string, streams, size, mbps int, gate func(context.Context) error) {
+type loadSchedule struct {
+	slow             bool
+	adaptive         bool
+	windowsBuffer    int
+	txBurst, rxBurst uint64
+	wait             func(context.Context) error
+}
+
+// All eight senders share the process with both tunnel endpoints. Windows
+// UDP writes can complete synchronously for seconds without blocking. Give
+// other runnable goroutines a turn without setting a target packet rate.
+func defaultLoadSchedule(network string, mbps int) loadSchedule {
+	if network == "udp" && mbps == 0 {
+		return loadSchedule{txBurst: 8, rxBurst: 8}
+	}
+	return loadSchedule{}
+}
+
+func runWithSchedule(b *testing.B, p wintunPair, port *uint16, network, direction string, streams, size, mbps int, schedule loadSchedule) {
 	if observeLoad != nil {
 		defer observeLoad(b, p)()
 	}
 	var flows []*loadFlow
-	for range streams {
+	for i := range streams {
 		client, server := loadSockets(b, p, network, *port)
+		if schedule.windowsBuffer > 0 {
+			checkWindows(b, client.(*net.UDPConn).SetReadBuffer(schedule.windowsBuffer))
+		}
 		(*port)++
 		if direction != "receive" {
-			flows = append(flows, &loadFlow{src: client, dst: server, tx: true})
+			f := &loadFlow{src: client, dst: server, tx: true, yieldEvery: schedule.txBurst}
+			if remote, ok := p.remote.tun.device.(stageTun); ok {
+				path := remote.in.Load()
+				f.firstWrite = &path.firstWrite[i]
+				f.firstTun = &path.firstRead[i]
+			}
+			flows = append(flows, f)
 		}
 		if direction != "send" {
-			flows = append(flows, &loadFlow{src: server, dst: client, backoff: gate})
+			flows = append(flows, &loadFlow{src: server, dst: client, backoff: schedule.wait, yieldEvery: schedule.rxBurst})
+		}
+	}
+	for _, f := range flows {
+		f.slow = schedule.slow
+	}
+	if schedule.adaptive {
+		if network != "udp" || direction != "duplex" || size <= 24 {
+			b.Fatal("adaptive load requires duplex UDP and payloads above 24 bytes")
+		}
+		for i := 0; i < len(flows); i += 2 {
+			tx, rx := udpflow.NewSender(), udpflow.NewSender()
+			flows[i].control = &loadControl{sender: tx, opposite: rx}
+			flows[i+1].control = &loadControl{sender: rx, opposite: tx}
 		}
 	}
 	// Arm the diagnostic peer only after the socket warmups. Its link
 	// notification counts all outbound packets, including unrelated traffic.
 	if remote, ok := p.remote.tun.device.(stageTun); ok {
+		defer observeAdapter(b, p.local.tun.device.(stageTun).Device)()
 		probe := remote.Device.(interface{ ObserveOutbound() func() (uint64, int) })
 		finish := probe.ObserveOutbound()
 		defer func() {
@@ -101,7 +148,46 @@ func runWintunCaseWithGate(b *testing.B, p wintunPair, port *uint16, network, di
 			}
 		}()
 	}
+	if network == "udp" {
+		defer observeUDPReceiver(b, p)()
+	}
 	runWintunLoad(b, flows, size, network == "tcp", mbps)
+}
+
+// Sample after warm-up and after the drain. These counters also include
+// unrelated interface traffic and can lag the test's per-flow counts.
+func observeAdapter(b *testing.B, nic tun.Device) func() {
+	luid := nic.(interface{ LUID() uint64 }).LUID()
+	before := windows.MibIfRow2{InterfaceLuid: luid}
+	checkWindows(b, windows.GetIfEntry2Ex(0, &before))
+	return func() {
+		after := windows.MibIfRow2{InterfaceLuid: luid}
+		if err := windows.GetIfEntry2Ex(0, &after); err != nil {
+			b.Errorf("Wintun counters: %v", err)
+			return
+		}
+		for key, value := range map[string]uint64{
+			"tx-if-discards": after.OutDiscards - before.OutDiscards,
+			"tx-if-errors":   after.OutErrors - before.OutErrors,
+			"tx-if-unicast":  after.OutUcastPkts - before.OutUcastPkts,
+		} {
+			b.ReportMetric(float64(value), key)
+			if b.Failed() {
+				b.Logf("%s=%d", key, value)
+			}
+		}
+	}
+}
+
+func observeUDPReceiver(b *testing.B, p wintunPair) func() {
+	before := p.stack.UDPReceiveErrors()
+	return func() {
+		errors := p.stack.UDPReceiveErrors() - before
+		b.ReportMetric(float64(errors), "gvisor-udp-rejected")
+		if b.Failed() {
+			b.Logf("gvisor-udp-rejected=%d", errors)
+		}
+	}
 }
 
 func loadSockets(b *testing.B, p wintunPair, network string, port uint16) (net.Conn, net.Conn) {
@@ -155,6 +241,12 @@ func loadSockets(b *testing.B, p wintunPair, network string, port uint16) (net.C
 var observeLoad func(*testing.B, wintunPair) func()
 
 type loadFlow struct {
+	slow                     bool
+	control                  *loadControl
+	yieldEvery               uint64
+	firstWrite               *atomic.Pointer[stageArrival]
+	firstTun                 *atomic.Pointer[stageArrival]
+	firstSend                time.Time
 	backoff                  func(context.Context) error
 	src, dst                 net.Conn
 	tx                       bool // relative to the Windows host
@@ -184,15 +276,34 @@ func (f *loadFlow) send(ctx context.Context, stop *atomic.Bool, packet []byte, t
 				return err
 			}
 		}
-		id := f.issued.Add(1)
+		var id uint64
+		if f.control != nil {
+			var err error
+			id, err = f.control.sender.Next(ctx)
+			if err != nil {
+				if stop.Load() {
+					break
+				}
+				return err
+			}
+			f.issued.Store(id)
+		} else {
+			id = f.issued.Add(1)
+		}
 		binary.LittleEndian.PutUint64(packet, id)
 		binary.LittleEndian.PutUint64(packet[8:], ^id)
+		if id == 1 {
+			f.firstSend = time.Now()
+		}
 		n, err := f.src.Write(packet)
 		if err != nil {
 			return err
 		}
 		if n != len(packet) {
 			return io.ErrShortWrite
+		}
+		if f.yieldEvery != 0 && id%f.yieldEvery == 0 {
+			runtime.Gosched()
 		}
 	}
 	if tcp {
@@ -225,6 +336,10 @@ func (f *loadFlow) receive(stop *atomic.Bool, want []byte, tcp bool, ready *sync
 			}
 			return err
 		}
+		if f.control != nil && n == 24 && binary.LittleEndian.Uint64(buf) == reportMagic {
+			f.control.opposite.Feedback(binary.LittleEndian.Uint64(buf[8:]), binary.LittleEndian.Uint64(buf[16:]))
+			continue
+		}
 		if n != len(want) || !bytes.Equal(buf[16:n], want[16:]) {
 			return fmt.Errorf("invalid payload of %d bytes", n)
 		}
@@ -254,11 +369,37 @@ func (f *loadFlow) receive(stop *atomic.Bool, want []byte, tcp bool, ready *sync
 		f.delivered++
 		if !stop.Load() {
 			f.measured++
+			// Pause application consumption, including feedback, on both ends.
+			if f.slow && f.measured%1024 == 0 {
+				time.Sleep(50 * time.Millisecond)
+			}
+			if f.control != nil {
+				if err := f.reportDelivery(id); err != nil {
+					return err
+				}
+			}
 		}
 	}
 }
 
 func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool, mbps int) {
+	var stopProfile func()
+	if dir := os.Getenv("WINTUN_CPU_DIR"); !tcp && dir != "" {
+		file, err := os.CreateTemp(dir, fmt.Sprintf("udp-%d-%d-*.pprof", size, mbps))
+		checkWindows(b, err)
+		if err := pprof.StartCPUProfile(file); err != nil {
+			file.Close()
+			b.Fatal(err)
+		}
+		b.Logf("CPU profile %s", file.Name())
+		stopProfile = sync.OnceFunc(func() {
+			pprof.StopCPUProfile()
+			if err := file.Close(); err != nil {
+				b.Error(err)
+			}
+		})
+		defer stopProfile()
+	}
 	ctx, cancel := context.WithCancel(b.Context())
 	defer cancel()
 	var stop atomic.Bool
@@ -277,6 +418,7 @@ func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool, mbps int
 
 	// Let all readers reach their first read before any sender can flood the tunnel.
 	ready.Wait()
+	sched := schedulerSnapshot()
 
 	// Each benchmark iteration is a time slice. Workers run continuously
 	// across iterations, with no synchronization between streams or packets.
@@ -301,6 +443,11 @@ func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool, mbps int
 	stop.Store(true)
 	cancel()
 	cpu = processTime(b) - cpu
+	delay := schedulerDelay(sched, schedulerSnapshot())
+	if stopProfile != nil {
+		stopProfile()
+	}
+	b.ReportMetric(float64(delay.Microseconds()), "sched-max-lower-us")
 	timeout := time.NewTimer(10 * time.Second)
 	defer timeout.Stop()
 	for range 2 * len(flows) {
@@ -312,12 +459,30 @@ func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool, mbps int
 		}
 	}
 
+	if flows[0].control != nil {
+		observeFeedback(b, flows)
+	}
 	var sent, delivered, tx, rx, txSent, txDelivered uint64
+	var latest, delayed time.Duration
+	var missed, matched int
 	failed := false
-	for _, f := range flows {
+	for i, f := range flows {
 		n := f.issued.Load()
 		if f.measured == 0 || (tcp && n != f.delivered) {
 			failed = true
+			missed++
+		}
+		if f.delivered > 0 {
+			latest = max(latest, f.firstDelivery.Sub(epoch))
+			if f.firstWrite != nil {
+				if r, w := f.firstTun.Load(), f.firstWrite.Load(); r != nil && w != nil {
+					b.Logf("flow %d tx first send=%v TUN=%d@%v inject=%d@%v delivered=%d@%v", i, f.firstSend.Sub(epoch), r.id, r.at.Sub(epoch), w.id, w.at.Sub(epoch), f.firstID, f.firstDelivery.Sub(epoch))
+				}
+				if first := f.firstWrite.Load(); first != nil && first.id == f.firstID {
+					matched++
+					delayed = max(delayed, f.firstDelivery.Sub(first.at))
+				}
+			}
 		}
 		sent += n
 		delivered += f.delivered
@@ -327,6 +492,17 @@ func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool, mbps int
 			txDelivered += f.delivered
 		} else {
 			rx += f.measured
+		}
+	}
+	if !tcp {
+		b.ReportMetric(float64(latest.Microseconds()), "last-first-us")
+		b.ReportMetric(float64(missed), "starved")
+		if matched > 0 {
+			b.ReportMetric(float64(matched), "tx-matched")
+			b.ReportMetric(float64(delayed.Microseconds()), "tx-first-wait-us")
+		}
+		if failed {
+			b.Logf("starved=%d last-first=%v tx-matched=%d tx-first-wait=%v sent=%d delivered=%d tx-sent=%d tx-delivered=%d rx-sent=%d rx-delivered=%d", missed, latest, matched, delayed, sent, delivered, txSent, txDelivered, sent-txSent, delivered-txDelivered)
 		}
 	}
 	if failed {
@@ -341,10 +517,13 @@ func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool, mbps int
 			}
 			b.Logf("flow %d %s: sent %d, received %d during load, %d including drain, reader ready at %v, first delivery %s", i, direction, f.issued.Load(), f.measured, f.delivered, f.firstRead.Sub(epoch), first)
 		}
-		b.Errorf("zero delivery during %v load or incomplete TCP drain", b.Elapsed())
+		b.Errorf("zero delivery during %v load or incomplete TCP drain (max sampled runnable delay >= %v)", b.Elapsed(), delay)
 	}
 	rate := float64(size) * 8 / 1e6 / b.Elapsed().Seconds()
 	b.ReportMetric(float64(tx+rx)*rate, "Mbit/s")
+	if tx+rx > 0 {
+		b.ReportMetric(float64(cpu.Nanoseconds())/float64(tx+rx), "cpu-ns/packet")
+	}
 	b.ReportMetric(float64(tx)*rate, "tx-Mbit/s")
 	b.ReportMetric(float64(rx)*rate, "rx-Mbit/s")
 	if !tcp {
@@ -376,23 +555,32 @@ func BenchmarkWintunPPS(b *testing.B) {
 				p := newWintunPair(b, defaultWintun(b), conn.NewDefaultBind())
 				verifyEcho(b, p.echo(b, false))
 				port++
-				c, err := p.stack.ListenUDPAddrPort(netip.AddrPortFrom(netip.MustParseAddr("192.0.2.2"), port))
-				checkWindows(b, err)
-				defer c.Close()
-				if observeLoad != nil {
-					defer observeLoad(b, p)()
-				}
-				if b.N != 1 {
-					b.Fatal("PPS trials require -benchtime=1x")
-				}
-				t := measureUDP(b, c, size, pps, 3000, false)
-				b.ReportMetric(float64(t.sent)/t.seconds, "offered-pps")
-				b.ReportMetric(float64(t.received)/t.seconds, "delivered-pps")
-				b.ReportMetric(float64(t.received*size*8)/1e6/t.seconds, "Mbit/s")
-				b.ReportMetric(float64(t.late), "late")
-				b.ReportMetric(100*float64(t.sent-t.received-t.late)/float64(t.sent), "loss-%")
-				b.ReportMetric(t.p99, "p99-us")
+				measureWintunPPS(b, p, p.local.tun.device, port, size, pps)
 			})
 		}
 	}
+}
+
+func measureWintunPPS(b *testing.B, p wintunPair, nic tun.Device, port uint16, size, pps int) {
+	c, err := p.stack.ListenUDPAddrPort(netip.AddrPortFrom(netip.MustParseAddr("192.0.2.2"), port))
+	checkWindows(b, err)
+	defer c.Close()
+	if observeLoad != nil {
+		defer observeLoad(b, p)()
+	}
+	if b.N != 1 {
+		b.Fatal("PPS trials require -benchtime=1x")
+	}
+	defer observeAdapter(b, nic)()
+	defer observeUDPReceiver(b, p)()
+	t := measureUDP(b, c, size, pps, 3000, false)
+	b.ReportMetric(float64(t.sent), "tx-sent")
+	b.ReportMetric(float64(t.sent-t.received-t.late), "missing")
+	b.ReportMetric(float64(t.sent)/t.seconds, "offered-pps")
+	b.ReportMetric(float64(t.received)/t.seconds, "delivered-pps")
+	b.ReportMetric(float64(t.received*size*8)/1e6/t.seconds, "Mbit/s")
+	b.ReportMetric(float64(t.received+t.late), "tx-delivered")
+	b.ReportMetric(float64(t.late), "late")
+	b.ReportMetric(100*float64(t.sent-t.received-t.late)/float64(t.sent), "loss-%")
+	b.ReportMetric(t.p99, "p99-us")
 }

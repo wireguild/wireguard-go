@@ -51,7 +51,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           go test -tags=wintun_integration ./.github/wintunbench ./tun/netstack
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          go test -race -count=1 -timeout=3m ./tun ./conn
+          go test -race -count=1 -timeout=3m ./tun ./conn ./udpflow
       - name: Exercise Wintun and encrypted IPv4 and IPv6 traffic
         id: integration
         run: |
@@ -80,6 +80,7 @@ jobs:
           GOWORK: 'off'
         run: |
           Copy-Item device/wintun_integration_windows_test.go,device/wintun_load*,device/wintun_stage* baseline/device/
+          Copy-Item -Force -Recurse udpflow baseline/
           Copy-Item tun/netstack/wintun_probe.go baseline/tun/netstack/
           go test -C baseline -c -tags=wintun_integration -o ../before.exe ./device
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -96,6 +97,22 @@ jobs:
           ./device.test.exe '-test.run' '^TestWintunTransportBuffers$' '-test.v' '-test.timeout=1m'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           go run ./.github/wintunbench
+      - name: Profile saturated duplex traffic separately from throughput tests
+        if: ${{ !cancelled() && steps.integration.outcome == 'success' && matrix.suite == 'transport' }}
+        env:
+          WINTUN_CPU_DIR: measurements/duplex-cpu
+        run: |
+          New-Item -ItemType Directory -Force $env:WINTUN_CPU_DIR | Out-Null
+          ./device.test.exe '-test.run=^$' '-test.bench=^BenchmarkWintunDuplexRates$/^dualRIO$/mbps=0$' '-test.benchtime=10s' '-test.timeout=3m' | Tee-Object measurements/duplex-cpu/load.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $profiles = @(Get-ChildItem $env:WINTUN_CPU_DIR -Filter '*.pprof')
+          if ($profiles.Count -ne 2) { throw 'Expected one UDP profile for each payload size' }
+          foreach ($profile in $profiles) {
+            go tool pprof -top -nodecount=50 ./device.test.exe $profile.FullName | Tee-Object "$($profile.FullName).top"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            go tool pprof -top -cum -nodecount=60 ./device.test.exe $profile.FullName | Tee-Object "$($profile.FullName).cum"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
       - name: Check sender timing independently of tunnel benchmarks
         if: ${{ !cancelled() && steps.integration.outcome == 'success' && (matrix.suite == 'controlled' || github.event_name == 'pull_request') }}
         run: ./device.test.exe '-test.run' '^TestUDPProcessSender$' '-test.v' '-test.timeout=30s'

@@ -219,7 +219,7 @@ func (device *Device) RoutineReadFromTUN() {
 		readErr     error
 		elems       = make([]*QueueOutboundElement, batchSize)
 		bufs        = make([][]byte, batchSize)
-		elemsByPeer = make(map[*Peer]*QueueOutboundElementsContainer, batchSize)
+		elemsByPeer peerBatches[QueueOutboundElementsContainer]
 		count       = 0
 		sizes       = make([]int, batchSize)
 		offset      = MessageTransportHeaderSize
@@ -277,17 +277,17 @@ func (device *Device) RoutineReadFromTUN() {
 			if device.trafficBind != nil {
 				elem.trafficClass = innerTrafficClass(elem.packet)
 			}
-			elemsForPeer, ok := elemsByPeer[peer]
-			if !ok {
-				elemsForPeer = device.GetOutboundElementsContainer()
-				elemsByPeer[peer] = elemsForPeer
+			slot := elemsByPeer.slot(peer)
+			if slot.container == nil {
+				slot.container = device.GetOutboundElementsContainer()
 			}
-			elemsForPeer.elems = append(elemsForPeer.elems, elem)
+			slot.container.elems = append(slot.container.elems, elem)
 			elems[i] = device.NewOutboundElement()
 			bufs[i] = elems[i].buffer[:]
 		}
 
-		for peer, elemsForPeer := range elemsByPeer {
+		for _, group := range elemsByPeer.groups {
+			peer, elemsForPeer := group.peer, group.container
 			if peer.isRunning.Load() {
 				peer.StagePackets(elemsForPeer)
 				peer.SendStagedPackets()
@@ -298,8 +298,8 @@ func (device *Device) RoutineReadFromTUN() {
 				}
 				device.PutOutboundElementsContainer(elemsForPeer)
 			}
-			delete(elemsByPeer, peer)
 		}
+		elemsByPeer.reset()
 
 		if readErr != nil {
 			if errors.Is(readErr, tun.ErrTooManySegments) {
@@ -429,10 +429,7 @@ func calculatePaddingSize(packetSize, mtu int) int {
 	if lastUnit > mtu {
 		lastUnit %= mtu
 	}
-	paddedSize := ((lastUnit + PaddingMultiple - 1) & ^(PaddingMultiple - 1))
-	if paddedSize > mtu {
-		paddedSize = mtu
-	}
+	paddedSize := min(((lastUnit + PaddingMultiple - 1) & ^(PaddingMultiple - 1)), mtu)
 	return paddedSize - lastUnit
 }
 
@@ -543,8 +540,7 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 		}
 		device.PutOutboundElementsContainer(elemsContainer)
 		if err != nil {
-			var errGSO conn.ErrUDPGSODisabled
-			if errors.As(err, &errGSO) {
+			if errGSO, ok := errors.AsType[conn.ErrUDPGSODisabled](err); ok {
 				device.log.Verbosef(err.Error())
 				err = errGSO.RetryErr
 			}

@@ -6,7 +6,6 @@
 package netstack
 
 import (
-	"context"
 	"io"
 	"os"
 	"syscall"
@@ -41,43 +40,32 @@ func (t *netTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 			return 0, os.ErrInvalid
 		}
 	}
-	// Endpoint.Close wakes pending reads. Read directly from the endpoint
-	// instead of copying each packet to a second queue in a notification.
-	pkt := t.ep.ReadContext(context.Background())
-	if pkt == nil {
+	pkt, ok := <-t.ep.queue
+	if !ok {
 		return 0, os.ErrClosed
 	}
 	defer t.ep.notifySenders()
 	for i := range limit {
 		if i > 0 {
-			pkt = t.ep.Read()
-			if pkt == nil {
+			select {
+			case pkt, ok = <-t.ep.queue:
+				if !ok {
+					return i, nil
+				}
+			default:
 				return i, nil
 			}
 		}
 		dst := bufs[i][offset:]
-		if len(dst) < pkt.Size() {
-			pkt.DecRef()
+		if int64(len(dst)) < pkt.Size() {
+			pkt.Release()
 			return i, io.ErrShortBuffer
 		}
-		sizes[i] = copyPacket(dst, pkt)
-		pkt.DecRef()
+		// ReadAt also reports EOF on a complete read.
+		sizes[i], _ = pkt.ReadAt(dst, 0)
+		pkt.Release()
 	}
 	return limit, nil
-}
-
-func copyPacket(dst []byte, pkt *stack.PacketBuffer) int {
-	views, skip := pkt.AsViewList()
-	n := 0
-	for v := views.Front(); v != nil; v = v.Next() {
-		if skip >= v.Size() {
-			skip -= v.Size()
-			continue
-		}
-		n += copy(dst[n:], v.AsSlice()[skip:])
-		skip = 0
-	}
-	return n
 }
 
 func (t *netTun) Write(bufs [][]byte, offset int) (int, error) {

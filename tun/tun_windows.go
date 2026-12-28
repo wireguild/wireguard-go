@@ -304,9 +304,14 @@ func (tun *NativeTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) 
 		return 0, os.ErrInvalid
 	}
 	n, empty := 0, 0
+	var bytesRead uint64
+	defer func() {
+		if bytesRead != 0 {
+			tun.rate.update(bytesRead)
+		}
+	}()
 retry:
-	start := nanotime()
-	shouldSpin := tun.spinDuration != 0 && tun.rate.current.Load() >= spinloopRateThreshold && uint64(start-tun.rate.nextStartTime.Load()) <= rateMeasurementGranularity*2
+	var spinStart int64
 	for n < limit {
 		if tun.closed.Load() {
 			return n, os.ErrClosed
@@ -324,7 +329,7 @@ retry:
 			}
 			sizes[n] = copy(bufs[n][offset:], packet)
 			tun.session.ReleaseReceivePacket(packet)
-			tun.rate.update(uint64(sizes[n]))
+			bytesRead += uint64(sizes[n])
 			n++
 		case windows.ERROR_NO_MORE_ITEMS:
 			empty = 0
@@ -332,7 +337,14 @@ retry:
 			if n > 0 {
 				return n, nil
 			}
-			if !shouldSpin || uint64(nanotime()-start) >= tun.spinDuration {
+			// Only consult the clock and the shared rate estimate on an empty ring.
+			if spinStart == 0 && tun.spinDuration != 0 && tun.rate.current.Load() >= spinloopRateThreshold {
+				now := nanotime()
+				if uint64(now-tun.rate.nextStartTime.Load()) <= rateMeasurementGranularity*2 {
+					spinStart = now
+				}
+			}
+			if spinStart == 0 || uint64(nanotime()-spinStart) >= tun.spinDuration {
 				// Bound the wait in case SetEvent fails during shutdown.
 				if _, err := windows.WaitForSingleObject(tun.readWait, 1000); err != nil {
 					return 0, fmt.Errorf("wait for Wintun packet: %w", err)

@@ -6,12 +6,31 @@ package device
 
 import (
 	"encoding/binary"
+	"runtime/metrics"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/wireguild/wireguard-go/conn"
 	"github.com/wireguild/wireguard-go/tun"
 )
+
+// The runtime samples runnable goroutines process-wide. This is a lower
+// bound on the worst sampled delay, not a per-flow or per-thread measure.
+func schedulerSnapshot() *metrics.Float64Histogram {
+	s := []metrics.Sample{{Name: "/sched/latencies:seconds"}}
+	metrics.Read(s)
+	return s[0].Value.Float64Histogram()
+}
+
+func schedulerDelay(before, after *metrics.Float64Histogram) time.Duration {
+	for i := len(after.Counts) - 1; i > 0; i-- {
+		if after.Counts[i] > before.Counts[i] {
+			return time.Duration(after.Buckets[i] * float64(time.Second))
+		}
+	}
+	return 0
+}
 
 // Each stage has its own worker. Keep their counters on separate cache lines
 // and update once per batch. Only the diagnostic benchmark pays this cost.
@@ -25,6 +44,12 @@ type stagePath struct {
 	innerSize, outerSize                  int
 	firstPort, endPort                    uint16
 	portOffset                            int
+	firstRead, firstWrite                 []atomic.Pointer[stageArrival]
+}
+
+type stageArrival struct {
+	id uint64
+	at time.Time
 }
 
 func newStagePath(size int, port uint16, streams int, tx bool) *stagePath {
@@ -36,6 +61,18 @@ func newStagePath(size int, port uint16, streams int, tx bool) *stagePath {
 	return &stagePath{
 		innerSize: inner, outerSize: inner + calculatePaddingSize(inner, 1420) + MessageTransportSize,
 		firstPort: port, endPort: port + uint16(streams), portOffset: offset,
+		firstWrite: make([]atomic.Pointer[stageArrival], streams),
+		firstRead:  make([]atomic.Pointer[stageArrival], streams),
+	}
+}
+
+func (p *stagePath) markFirst(records []atomic.Pointer[stageArrival], packet []byte) {
+	if len(packet) < 36 {
+		return
+	}
+	first := &records[binary.BigEndian.Uint16(packet[p.portOffset:])-p.firstPort]
+	if first.Load() == nil {
+		first.CompareAndSwap(nil, &stageArrival{binary.LittleEndian.Uint64(packet[28:]), time.Now()})
 	}
 }
 
@@ -78,6 +115,7 @@ func (t stageTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 		for i := range n {
 			if sizes[i] == p.innerSize && p.inner(bufs[i][offset:offset+sizes[i]]) {
 				count++
+				p.markFirst(p.firstRead, bufs[i][offset:offset+sizes[i]])
 			}
 		}
 		p.tunRead.Add(count)
@@ -86,18 +124,54 @@ func (t stageTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 }
 
 func (t stageTun) Write(bufs [][]byte, offset int) (int, error) {
+	p := t.in.Load()
+	var count uint64
+	if p != nil {
+		for _, buf := range bufs {
+			if p.inner(buf[offset:]) {
+				count++
+				p.markFirst(p.firstWrite, buf[offset:])
+			}
+		}
+	}
 	n, err := t.Device.Write(bufs, offset)
 	// Wintun includes full-ring drops among consumed packets.
-	if p := t.in.Load(); p != nil {
-		var count uint64
-		for i := range n {
-			if p.inner(bufs[i][offset:]) {
-				count++
+	if p != nil {
+		for _, buf := range bufs[n:] {
+			if p.inner(buf[offset:]) {
+				count--
 			}
 		}
 		p.tunWrite.Add(count)
 	}
 	return n, err
+}
+
+func TestWintunFirstArrival(t *testing.T) {
+	p := newStagePath(64, 31000, 4, true)
+	packet := make([]byte, p.innerSize)
+	for _, id := range []uint64{41, 5} {
+		binary.BigEndian.PutUint16(packet[22:], 31002)
+		binary.LittleEndian.PutUint64(packet[28:], id)
+		p.markFirst(p.firstRead, packet)
+	}
+	if got := p.firstRead[2].Load(); got == nil || got.id != 41 || got.at.IsZero() {
+		t.Fatalf("first read was overwritten: %v", got)
+	}
+	if p.firstWrite[2].Load() != nil || p.firstRead[0].Load() != nil {
+		t.Fatal("unrelated flow or stage was marked")
+	}
+}
+
+func TestWintunSchedulerDelay(t *testing.T) {
+	before := &metrics.Float64Histogram{Buckets: []float64{-1, 0, 0.25, 0.5, 1}, Counts: []uint64{0, 0, 1, 3}}
+	after := &metrics.Float64Histogram{Buckets: before.Buckets, Counts: []uint64{0, 3, 2, 3}}
+	if d := schedulerDelay(before, after); d != 250*time.Millisecond {
+		t.Fatalf("delay=%v", d)
+	}
+	if d := schedulerDelay(after, after); d != 0 {
+		t.Fatalf("no new samples: delay=%v", d)
+	}
 }
 
 type stageBind struct {

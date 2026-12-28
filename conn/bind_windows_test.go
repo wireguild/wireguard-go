@@ -176,6 +176,46 @@ func TestWinRingLoopback(t *testing.T) {
 	}
 }
 
+func TestWinRingReceiveEndpoints(t *testing.T) {
+	const batch, depth = 8, 64
+	a, fns, dst := openWinRingQueue(t, batch, depth)
+	b, _, other := openWinRingQueue(t, batch, depth)
+	rx := rioBuffers(batch, 1)
+	sizes, eps := make([]int, batch), make([]Endpoint, batch)
+	senders := []*WinRingBind{a, b}
+	sources := []string{dst[0].DstToString(), other[0].DstToString()}
+	var saved []Endpoint
+	var ids []byte
+	// Retain the returned endpoints across refills and a complete ring wrap.
+	for round := range depth/batch + 1 {
+		for i := range batch {
+			id := byte((i + round/(depth/batch)) % 2)
+			if err := senders[id].Send([][]byte{{id}}, dst[0]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for left := batch; left > 0; {
+			n, err := fns[0](rx, sizes, eps)
+			if err != nil || n < 1 || n > left {
+				t.Fatalf("receive (%d, %v)", n, err)
+			}
+			for i := range n {
+				if sizes[i] != 1 || rx[i][0] > 1 {
+					t.Fatal("invalid source identifier")
+				}
+				saved = append(saved, eps[i])
+				ids = append(ids, rx[i][0])
+			}
+			left -= n
+		}
+	}
+	for i, ep := range saved {
+		if got, want := ep.DstToString(), sources[ids[i]]; got != want {
+			t.Fatalf("endpoint %d = %s, want %s", i, got, want)
+		}
+	}
+}
+
 func TestWinRingOversizeReceive(t *testing.T) {
 	_, fns, dst := openWinRing(t, 8)
 	sender, err := net.Dial("udp4", dst[0].DstToString())
@@ -272,6 +312,44 @@ func BenchmarkWinRingLoopback(b *testing.B) {
 					b.ReportMetric(float64(stats.RX.Waits)/packets, "rx-waits/packet")
 					b.ReportMetric(float64(stats.TX.CompletionErrors), "tx-errors")
 				})
+			}
+		}
+	}
+}
+
+func TestWinRingOptions(t *testing.T) {
+	for _, opts := range []WinRingOptions{{BatchSize: 2}, {QueueSize: 63}, {ReceiveBufferSize: -1}, {SendBufferSize: -1}} {
+		if _, err := NewWinRingBindWithOptions(opts); err == nil {
+			t.Errorf("accepted %+v", opts)
+		}
+	}
+	b, err := NewWinRingBindWithOptions(WinRingOptions{})
+	if err != nil || b.BatchSize() != 1 {
+		t.Fatalf("defaults: %T, %v", b, err)
+	}
+	opts := WinRingOptions{BatchSize: 32, QueueSize: 128, ReceiveBufferSize: 4 << 20, SendBufferSize: 1 << 20}
+	b, err = NewWinRingBindWithOptions(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rio, ok := b.(*WinRingBind)
+	if !ok {
+		t.Skip("Windows registered I/O unavailable")
+	}
+	if rio.BatchSize() != opts.BatchSize {
+		t.Fatalf("batch=%d", rio.BatchSize())
+	}
+	for range 2 {
+		if _, _, err := rio.Open(0); err != nil {
+			t.Fatal(err)
+		}
+		stats := rio.Stats()
+		if err := rio.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range []WinRingFamilyStats{stats.IPv4, stats.IPv6} {
+			if s.ReceiveBufferBytes != opts.ReceiveBufferSize || s.SendBufferBytes != opts.SendBufferSize || s.RX.Capacity != opts.QueueSize || s.TX.Capacity != opts.QueueSize {
+				t.Fatalf("unexpected RIO options after Open: %+v", s)
 			}
 		}
 	}

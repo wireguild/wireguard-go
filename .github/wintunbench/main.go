@@ -50,6 +50,26 @@ func parse(output string) (results, error) {
 		if m["echoes/s"] > 0 {
 			m["CPU-us/echo"] = 10000 * m["process-CPU-%"] / m["echoes/s"]
 		}
+		if strings.HasPrefix(match[1], "BenchmarkWintunDuplexRates/") {
+			for _, dir := range []string{"tx", "rx"} {
+				sent := m[dir+"-sent"]
+				got, ok := m[dir+"-delivered"]
+				if !ok || sent <= 0 || got < 0 || got > sent {
+					return rows, fmt.Errorf("invalid %s delivery counts for %s", dir, match[1])
+				}
+				m[dir+"-loss-%"] = 100 * (sent - got) / sent
+				submitted, haveSend := m[dir+"-bind-send"]
+				received, haveRecv := m[dir+"-bind-recv"]
+				if haveSend && haveRecv && submitted > 0 {
+					// Keep the signed gap. A partial failed send can leave more
+					// received packets than the bind reported as submitted.
+					m[dir+"-bind-gap-%"] = 100 * (submitted - received) / submitted
+				}
+			}
+			if reports, ok := m["feedback-sent"]; ok {
+				m["feedback/1k"] = 1000 * reports / (m["tx-sent"] + m["rx-sent"])
+			}
+		}
 		rows[match[1]] = append(rows[match[1]], m)
 	}
 	return rows, nil
@@ -163,9 +183,16 @@ func (r *runner) compare(title string, rounds []round) {
 			}
 			var parts []string
 			keys := []string{"offered-Mbit/s", "offered-pps", "delivered-pps", "Mbit/s", "process-CPU-%", "CPU-us/echo", "p99-us", "loss-%", "late", "ring-drops", "gvisor-drops", "wintun-drops", "wintun-empty", "wintun-invalid", "rio-rx-failed", "rio-tx-failed"}
+			keys = append(keys, "cpu-ns/packet", "tx-loss-%", "rx-loss-%")
+			keys = append(keys, "tx-bind-gap-%", "rx-bind-gap-%", "remote-rx-failed", "remote-tx-failed")
 			if strings.HasPrefix(name, "BenchmarkWintunTransport/") {
 				keys = append(keys, "local-rcvbuf", "local-sndbuf", "remote-rcvbuf", "remote-sndbuf", "tx-bind-send", "tx-bind-recv", "rx-bind-send", "rx-bind-recv")
 			}
+			if strings.HasPrefix(name, "BenchmarkWintunIngress/") {
+				keys = append(keys, "tx-sent", "tx-tun-read", "tx-bind-send", "tx-bind-recv", "tx-tun-write", "tx-delivered")
+			}
+			keys = append(keys, "gvisor-rcvbuf", "gvisor-udp-rejected", "tx-if-unicast", "tx-if-discards", "tx-if-errors", "last-first-us", "tx-first-wait-us", "tx-matched", "starved", "sched-max-lower-us")
+			keys = append(keys, "feedback-sent", "feedback-reports", "feedback/1k", "window-mean", "window-cuts", "window-waits", "window-stalls", "probes")
 			for _, key := range keys {
 				var values, changes []float64
 				for _, group := range paired {
@@ -182,7 +209,7 @@ func (r *runner) compare(title string, rounds []round) {
 					continue
 				}
 				part := fmt.Sprintf("%.4g %s", median(values), key)
-				if key == "loss-%" {
+				if strings.HasSuffix(key, "loss-%") {
 					part += fmt.Sprintf(" (max %.4g%%)", slices.Max(values))
 				} else if len(changes) == len(values) && key != "late" {
 					part += fmt.Sprintf(" (%+.1f%% paired)", median(changes))
@@ -190,9 +217,9 @@ func (r *runner) compare(title string, rounds []round) {
 				parts = append(parts, part)
 			}
 			fmt.Fprintf(r.summary, "- %s — %s\n", build, strings.Join(parts, ", "))
-			if strings.HasPrefix(name, "BenchmarkWintunStages/") {
+			if strings.HasPrefix(name, "BenchmarkWintunStages/") || strings.HasPrefix(name, "BenchmarkWintunDuplexRates/") {
 				m := paired[0][build][name][0]
-				fmt.Fprintf(r.summary, "  - gVisor outbound queue admitted %.0f of %.0f RX sends, %.0f still queued\n", m["rx-admitted"], m["rx-sent"], m["rx-queued"])
+				fmt.Fprintf(r.summary, "  - gVisor outbound queue admitted %.0f packets including control traffic, %.0f still queued\n", m["rx-admitted"], m["rx-queued"])
 				for _, dir := range []string{"tx", "rx"} {
 					var path []string
 					for _, stage := range []string{"sent", "tun-read", "bind-send", "bind-recv", "tun-write", "delivered"} {
@@ -314,12 +341,15 @@ func main() {
 	order := [][]string{{"master", "branch"}, {"branch", "master"}}
 	switch os.Getenv("WINTUN_SUITE") {
 	case "transport":
+		r.suite("Duplex UDP with four streams per direction", "duplex", "^BenchmarkWintunDuplexRates$/^(default|combined|dualRIO|adaptive|slow|slow-adaptive|deepSocket)$", [][]string{{"branch"}}, 3, 44)
+		r.suite("Windows UDP to Wintun, external sender", "ingress", "^BenchmarkWintunIngress$", [][]string{{"branch"}, {"branch"}}, 0, 8)
 		r.suite("UDP socket buffers and bind types", "transport", "^BenchmarkWintunTransport$", [][]string{{"branch"}, {"branch"}}, 3, 20)
 	case "controlled":
 		r.suite("Separate Windows sender, one-way latency", "pps", "^BenchmarkWintunPPS$", order, 0, 14)
 		r.suite("Paced duplex UDP", "paced", "^BenchmarkWintunUDP$", order, 3, 24)
 		r.suite("Queue and batch controls", "queues", "^BenchmarkWintunQueues$", [][]string{{"branch"}, {"branch"}}, 3, 18)
 	case "stress":
+		fmt.Fprint(r.summary, "Unpaced UDP senders yield every eight datagrams on both builds. Interface counters include background traffic. Scheduler delay is a process-wide sampled lower bound.\n\n")
 		fmt.Fprint(r.summary, "Stage counts follow sent → TUN read → bind send → bind receive → TUN write → delivered. Counts include the drain.\n\n")
 		r.suite("UDP path diagnostics", "stages", "^BenchmarkWintunStages$", order[:1], 3, 6)
 		r.suite("Unpaced UDP and TCP", "load", "^BenchmarkWintunLoad$", slices.Repeat(order, 2), 3, 18)

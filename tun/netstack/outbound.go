@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -25,19 +26,23 @@ type OutboundQueueStats struct {
 // OutboundQueueStats samples queue depth and cumulative overflow independently.
 func (n *Net) OutboundQueueStats() OutboundQueueStats {
 	return OutboundQueueStats{
-		Capacity: n.ep.capacity,
-		Queued:   n.ep.NumQueued(),
+		Capacity: cap(n.ep.queue),
+		Queued:   len(n.ep.queue),
 		Dropped:  n.ep.dropped.Load(),
 	}
 }
 
 type outboundEndpoint struct {
 	*channel.Endpoint
-	capacity int
-	dropped  atomic.Uint64
-	batches  sync.RWMutex
-	closed   atomic.Bool
-	waiters  atomic.Pointer[chan struct{}]
+	// Keep only the wire bytes. ToBuffer shares the underlying chunks
+	// without cloning the stack's per-packet routing and protocol state.
+	queue     chan buffer.Buffer
+	observers int
+	admitted  atomic.Uint64
+	dropped   atomic.Uint64
+	batches   sync.RWMutex // serializes Close and observer changes against WritePackets
+	closed    atomic.Bool
+	waiters   atomic.Pointer[chan struct{}]
 }
 
 // WaitForOutboundSpace lets application senders slow down before UDP writes
@@ -48,7 +53,7 @@ func (n *Net) WaitForOutboundSpace(ctx context.Context) error {
 	if e.closed.Load() {
 		return os.ErrClosed
 	}
-	if e.NumQueued()*4 < e.capacity*3 {
+	if len(e.queue)*4 < cap(e.queue)*3 {
 		return ctx.Err()
 	}
 	for {
@@ -67,7 +72,7 @@ func (n *Net) WaitForOutboundSpace(ctx context.Context) error {
 		if e.closed.Load() {
 			return os.ErrClosed
 		}
-		if e.NumQueued() <= e.capacity/2 {
+		if len(e.queue) <= cap(e.queue)/2 {
 			return nil
 		}
 		select {
@@ -77,7 +82,7 @@ func (n *Net) WaitForOutboundSpace(ctx context.Context) error {
 			if e.closed.Load() {
 				return os.ErrClosed
 			}
-			if e.NumQueued() <= e.capacity/2 {
+			if len(e.queue) <= cap(e.queue)/2 {
 				return ctx.Err()
 			}
 		}
@@ -86,7 +91,7 @@ func (n *Net) WaitForOutboundSpace(ctx context.Context) error {
 
 func (e *outboundEndpoint) notifySenders() {
 	wait := e.waiters.Load()
-	if wait == nil || (!e.closed.Load() && e.NumQueued() > e.capacity/2) {
+	if wait == nil || (!e.closed.Load() && len(e.queue) > cap(e.queue)/2) {
 		return
 	}
 	if e.waiters.CompareAndSwap(wait, nil) {
@@ -95,25 +100,40 @@ func (e *outboundEndpoint) notifySenders() {
 }
 
 func (e *outboundEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
-	// channel reports overflow as a short write with nil error. Close can
-	// give the same result only after part of a list was written, so keep
-	// it out of multi-packet writes. Single-packet writes need no extra lock.
-	total := pkts.Len()
-	if total > 1 {
-		e.batches.RLock()
-		defer e.batches.RUnlock()
+	e.batches.RLock()
+	defer e.batches.RUnlock()
+	if e.closed.Load() {
+		return 0, &tcpip.ErrClosedForSend{}
 	}
-	n, err := e.Endpoint.WritePackets(pkts)
-	if err == nil && n < total {
-		e.dropped.Add(uint64(total - n))
+	n := 0
+enqueue:
+	for _, pkt := range pkts.AsSlice() {
+		b := pkt.ToBuffer()
+		select {
+		case e.queue <- b:
+			n++
+		default:
+			b.Release()
+			e.dropped.Add(uint64(pkts.Len() - n))
+			break enqueue
+		}
 	}
-	return n, err
+	if e.observers != 0 {
+		e.admitted.Add(uint64(n))
+	}
+	return n, nil
 }
 
 func (e *outboundEndpoint) Close() {
-	e.closed.Store(true)
-	e.notifySenders()
 	e.batches.Lock()
 	defer e.batches.Unlock()
+	if e.closed.Swap(true) {
+		return
+	}
+	e.notifySenders()
+	close(e.queue)
+	for b := range e.queue {
+		b.Release()
+	}
 	e.Endpoint.Close()
 }

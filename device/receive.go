@@ -90,7 +90,7 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 		count       int
 		endpoints   = make([]conn.Endpoint, maxBatchSize)
 		deathSpiral int
-		elemsByPeer = make(map[*Peer]*QueueInboundElementsContainer, maxBatchSize)
+		elemsByPeer peerBatches[QueueInboundElementsContainer]
 	)
 
 	for i := range bufsArrs {
@@ -99,7 +99,7 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 	}
 
 	defer func() {
-		for i := 0; i < maxBatchSize; i++ {
+		for i := range maxBatchSize {
 			if bufsArrs[i] != nil {
 				device.PutMessageBuffer(bufsArrs[i])
 			}
@@ -161,7 +161,7 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 
 				// check keypair expiry
 
-				if keypair.created.Add(RejectAfterTime).Before(time.Now()) {
+				if time.Since(keypair.created) > RejectAfterTime {
 					continue
 				}
 
@@ -174,13 +174,12 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 				elem.endpoint = endpoints[i]
 				elem.counter = 0
 
-				elemsForPeer, ok := elemsByPeer[peer]
-				if !ok {
-					elemsForPeer = device.GetInboundElementsContainer()
-					elemsForPeer.Lock()
-					elemsByPeer[peer] = elemsForPeer
+				slot := elemsByPeer.slot(peer)
+				if slot.container == nil {
+					slot.container = device.GetInboundElementsContainer()
+					slot.container.Lock()
 				}
-				elemsForPeer.elems = append(elemsForPeer.elems, elem)
+				slot.container.elems = append(slot.container.elems, elem)
 				bufsArrs[i] = device.GetMessageBuffer()
 				bufs[i] = bufsArrs[i][:]
 				continue
@@ -219,7 +218,8 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 			default:
 			}
 		}
-		for peer, elemsContainer := range elemsByPeer {
+		for _, group := range elemsByPeer.groups {
+			peer, elemsContainer := group.peer, group.container
 			if peer.isRunning.Load() {
 				peer.queue.inbound.c <- elemsContainer
 				device.queue.decryption.c <- elemsContainer
@@ -230,8 +230,8 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 				}
 				device.PutInboundElementsContainer(elemsContainer)
 			}
-			delete(elemsByPeer, peer)
 		}
+		elemsByPeer.reset()
 	}
 }
 

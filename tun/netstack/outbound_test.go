@@ -14,6 +14,7 @@ import (
 
 	"github.com/wireguild/wireguard-go/tun"
 
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
@@ -85,6 +86,29 @@ func TestOutboundPartialWrite(t *testing.T) {
 	}
 	if got := network.OutboundQueueStats().Dropped; got != 2 {
 		t.Fatalf("dropped %d, want 2", got)
+	}
+}
+
+func TestOutboundWireBytes(t *testing.T) {
+	dev, network, _ := outboundUDP(t, Options{})
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		ReserveHeaderBytes: 64,
+		Payload:            buffer.MakeWithData([]byte("payload")),
+	})
+	copy(pkt.NetworkHeader().Push(4), "head")
+	var list stack.PacketBufferList
+	list.PushBack(pkt)
+	n, err := network.ep.WritePackets(list)
+	// A queued packet must survive release of the stack's reference and
+	// omit unused header space, even with separate header and payload views.
+	list.Reset()
+	if n != 1 || err != nil {
+		t.Fatalf("write %d: %v", n, err)
+	}
+	const want = "headpayload"
+	buf, sizes := make([]byte, len(want)), []int{0}
+	if n, err := dev.Read([][]byte{buf}, sizes, 0); n != 1 || err != nil || sizes[0] != len(want) || string(buf) != want {
+		t.Fatalf("read %d, size %d, data %q: %v", n, sizes[0], buf, err)
 	}
 }
 
@@ -267,5 +291,24 @@ func TestOutboundPacedBurst(t *testing.T) {
 	}
 	if q := network.OutboundQueueStats(); q.Queued != 0 || q.Dropped != 0 {
 		t.Fatalf("unexpected queue stats: %+v", q)
+	}
+}
+
+func TestReceiveBufferSize(t *testing.T) {
+	for _, size := range []int{0, stack.MinBufferSize, 1 << 20, stack.DefaultMaxBufferSize} {
+		_, n, _ := outboundUDP(t, Options{ReceiveBufferSize: size})
+		want := size
+		if want == 0 {
+			want = stack.DefaultBufferSize
+		}
+		if got, err := n.configureReceiveBuffer(0); err != nil || got != want {
+			t.Fatalf("size %d: got %d, %v", size, got, err)
+		}
+	}
+	for _, size := range []int{-1, stack.MinBufferSize - 1, stack.DefaultMaxBufferSize + 1} {
+		if d, _, err := CreateNetTUNWithOptions(nil, nil, 1420, Options{ReceiveBufferSize: size}); err == nil {
+			d.Close()
+			t.Errorf("accepted receive buffer %d", size)
+		}
 	}
 }

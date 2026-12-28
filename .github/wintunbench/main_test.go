@@ -77,3 +77,67 @@ func TestPPSRequiresCompleteLowLossRounds(t *testing.T) {
 		t.Fatal(out.String())
 	}
 }
+
+func TestWintunIngressSummary(t *testing.T) {
+	var out bytes.Buffer
+	r := runner{summary: &out}
+	const line = "BenchmarkWintunPPS/bytes=64/pps=100000-4 1 270 ns/op 300000 tx-if-unicast 21 tx-if-discards 0 tx-if-errors"
+	rows, err := parse(line)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.compare("ingress", []round{{"branch": rows}})
+	for _, want := range []string{"21 tx-if-discards", "0 tx-if-errors"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("missing %q in %s", want, out.String())
+		}
+	}
+}
+
+func TestDuplexDirectionLoss(t *testing.T) {
+	const prefix = "BenchmarkWintunDuplexRates/dualRIO/bytes=64-mbps=100"
+	const line = prefix + "-4 60 50000000 ns/op 1234 cpu-ns/packet 100 tx-sent 99 tx-delivered 100 tx-bind-send 99 tx-bind-recv 48 rx-bind-send 48 rx-bind-recv 50 rx-sent 45 rx-delivered"
+	rows, err := parse(line)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := rows[prefix][0]
+	if tx, rx := m["tx-bind-gap-%"], m["rx-bind-gap-%"]; tx != 1 || rx != 0 {
+		t.Fatalf("socket gaps %v", m)
+	}
+	if m["tx-loss-%"] != 1 || m["rx-loss-%"] != 10 || m["cpu-ns/packet"] != 1234 {
+		t.Fatalf("metrics %v", m)
+	}
+	for _, invalid := range []string{strings.TrimSuffix(line, " 45 rx-delivered"), strings.Replace(line, "99 tx", "101 tx", 1), strings.Replace(line, "50 rx", "0 rx", 1)} {
+		if _, err := parse(invalid); err == nil {
+			t.Errorf("accepted %q", invalid)
+		}
+	}
+}
+
+func TestFeedbackPerThousand(t *testing.T) {
+	const prefix = "BenchmarkWintunDuplexRates/adaptive/bytes=1300-mbps=0"
+	rows, err := parse(prefix + "-4 60 50000000 ns/op 128 tx-sent 128 tx-delivered 64 rx-sent 63 rx-delivered 3 feedback-sent 2 feedback-reports")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rows[prefix][0]["feedback/1k"]; got != 15.625 {
+		t.Fatalf("feedback per thousand sent: %v", got)
+	}
+}
+
+func TestDuplexQueueIncludesControlTraffic(t *testing.T) {
+	const name = "BenchmarkWintunDuplexRates/adaptive/bytes=64-mbps=0"
+	m := metrics{"rx-admitted": 103, "rx-queued": 2}
+	for _, dir := range []string{"tx", "rx"} {
+		for _, stage := range []string{"sent", "tun-read", "bind-send", "bind-recv", "tun-write", "delivered"} {
+			m[dir+"-"+stage] = 100
+		}
+	}
+	var out bytes.Buffer
+	r := runner{summary: &out}
+	r.compare("duplex", []round{{"branch": {name: {m}}}})
+	if len(r.failures) != 0 || !strings.Contains(out.String(), "103 packets including control traffic, 2 still queued") {
+		t.Fatal(out.String(), r.failures)
+	}
+}

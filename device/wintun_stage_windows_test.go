@@ -20,23 +20,16 @@ func BenchmarkWintunStages(b *testing.B) {
 	for _, mbps := range []int{10, 100, 0} {
 		for _, size := range []int{64, 1300} {
 			b.Run(fmt.Sprintf("mbps=%d/bytes=%d", mbps, size), func(b *testing.B) {
-				benchmarkWintunStages(b, size, mbps)
+				benchmarkWintunStages(b, size, mbps, defaultLoadSchedule("udp", mbps))
 			})
 		}
 	}
 }
 
-func benchmarkWintunStages(b *testing.B, size, mbps int) {
+func benchmarkWintunStages(b *testing.B, size, mbps int, schedule loadSchedule) {
 	const streams = 4
-	var tx, rx atomic.Pointer[stagePath]
 	nic := defaultWintun(b)
-	local := conn.NewDefaultBind()
-	p := newWintunPairWithRemote(b, stageTun{nic, &tx, &rx},
-		stageBind{local, local.(conn.BindSocketToInterface), &tx, &rx},
-		func(dev tun.Device, bind conn.Bind) (tun.Device, conn.Bind) {
-			return stageTun{dev, &rx, &tx}, stageBind{bind, bind.(conn.BindSocketToInterface), &rx, &tx}
-		})
-	verifyEcho(b, p.echo(b, false))
+	p, tx, rx := newStagePair(b, nic)
 	port := uint16(31000)
 	tx.Store(newStagePath(size, port, streams, true))
 	rx.Store(newStagePath(size, port, streams, false))
@@ -54,5 +47,17 @@ func benchmarkWintunStages(b *testing.B, size, mbps int) {
 		tx.Swap(nil).report(b, "tx")
 		rx.Swap(nil).report(b, "rx")
 	}()
-	runWintunDuplex(b, p, &port, streams, size, mbps)
+	runWithSchedule(b, p, &port, "udp", "duplex", streams, size, mbps, schedule)
+}
+
+func newStagePair(b *testing.B, nic tun.Device) (wintunPair, *atomic.Pointer[stagePath], *atomic.Pointer[stagePath]) {
+	var tx, rx atomic.Pointer[stagePath]
+	local := conn.NewDefaultBind()
+	p := newWintunPairWithRemote(b, stageTun{nic, &tx, &rx},
+		stageBind{local, local.(conn.BindSocketToInterface), &tx, &rx},
+		func(dev tun.Device, bind conn.Bind) (tun.Device, conn.Bind) {
+			return stageTun{dev, &rx, &tx}, stageBind{bind, bind.(conn.BindSocketToInterface), &rx, &tx}
+		})
+	verifyEcho(b, p.echo(b, false))
+	return p, &tx, &rx
 }

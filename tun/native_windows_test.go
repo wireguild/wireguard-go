@@ -180,6 +180,7 @@ func TestWintunReadBatch(t *testing.T) {
 		s := &packetSession{}
 		tun := testNativeTun(t, s)
 		tun.batchSize = opts.BatchSize
+		tun.rate.nextStartTime.Store(nanotime())
 		bufs := make([][]byte, size+1)
 		sizes := make([]int, len(bufs))
 		for i := range bufs {
@@ -197,6 +198,9 @@ func TestWintunReadBatch(t *testing.T) {
 		}
 		if n, err := tun.Read(bufs, sizes, 1); n != 1 || err != nil || s.released != size+1 || bufs[0][1] != byte(size) {
 			t.Fatalf("partial batch: Read = %d, %v, released %d", n, err, s.released)
+		}
+		if got := tun.rate.nextByteCount.Load(); got != uint64(2*(size+1)) {
+			t.Fatalf("full and partial batches: counted %d bytes", got)
 		}
 	}
 }

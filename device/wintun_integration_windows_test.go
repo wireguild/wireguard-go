@@ -69,6 +69,11 @@ func newWintunStackPair(tb testing.TB, nic tun.Device, bind conn.Bind, wrap func
 	const setup = `
 $ErrorActionPreference = 'Stop'
 $alias = $env:WIREGUILD_TEST_ADAPTER
+$deadline = (Get-Date).AddSeconds(10)
+while (!(Get-NetIPInterface -InterfaceAlias $alias -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+    if ((Get-Date) -ge $deadline) { throw "Interface not ready: $alias" }
+    Start-Sleep -Milliseconds 100
+}
 New-NetIPAddress -InterfaceAlias $alias -IPAddress 192.0.2.1 -PrefixLength 30 -PolicyStore ActiveStore | Out-Null
 New-NetIPAddress -InterfaceAlias $alias -IPAddress 2001:db8:fe::1 -PrefixLength 126 -PolicyStore ActiveStore | Out-Null
 foreach ($ip in '192.0.2.1', '2001:db8:fe::1') {

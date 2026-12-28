@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MIT
+
+// Package udpflow limits outstanding application UDP datagrams using feedback
+// from a cooperating receiver. It does not retransmit missing datagrams.
+package udpflow
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+const (
+	minWindow  = 64
+	maxWindow  = 512
+	stallDelay = 25 * time.Millisecond
+	probeDelay = 100 * time.Millisecond
+)
+
+// Sender controls one direction of one session of similar-sized datagrams.
+// Use one sending goroutine. Feedback and Stats may run concurrently.
+type Sender struct {
+	blockedAt                 time.Time
+	progress                  chan struct{}
+	timer                     *time.Timer
+	stats                     Stats
+	sent, through, delivered  uint64
+	growAfter, reducedThrough uint64
+	delay                     time.Duration
+	mu                        sync.Mutex
+	waiting                   bool
+	constrained               bool
+}
+
+// Stats describes the current packet window and cumulative event counts.
+type Stats struct {
+	Window, Reports, Reductions, Probes, Waits, Stalls uint64
+}
+
+func NewSender() *Sender {
+	return &Sender{progress: make(chan struct{}, 1), delay: probeDelay,
+		stats: Stats{Window: 128}, growAfter: 128}
+}
+
+func (s *Sender) Stats() Stats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stats
+}
+
+// Next reserves a sequence number starting at one. Send it immediately.
+// If feedback stops, allow one probe at a time with exponential backoff.
+// Discard the sender at session end or on a fatal write error.
+func (s *Sender) Next(ctx context.Context) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if s.sent-s.through < s.stats.Window {
+			s.sent++
+			return s.sent, nil
+		}
+		s.stats.Waits++
+		s.waiting = true
+		s.constrained = true
+		s.blockedAt = time.Now()
+		if s.timer == nil {
+			s.timer = time.NewTimer(s.delay)
+		} else {
+			s.timer.Reset(s.delay)
+		}
+		s.mu.Unlock()
+		expired := false
+		select {
+		case <-ctx.Done():
+		case <-s.progress:
+		case <-s.timer.C:
+			expired = true
+		}
+		s.timer.Stop()
+		s.mu.Lock()
+		if expired && s.waiting && ctx.Err() == nil {
+			s.waiting = false
+			s.stats.Window = minWindow
+			s.stats.Probes++
+			s.constrained = false
+			s.delay = min(2*s.delay, time.Second)
+			s.sent++
+			s.growAfter = s.sent + s.stats.Window
+			return s.sent, nil
+		}
+		s.waiting = false
+	}
+}
+
+// Feedback reports the highest sequence processed and the total number of
+// unique datagrams processed in this session. Send reports at least every
+// 64 packets and immediately after an idle period (e.g. 25 ms) so a probe
+// gets a reply. Authenticate and demultiplex reports before calling Feedback.
+// Stale or inconsistent reports are ignored.
+func (s *Sender) Feedback(through, delivered uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if through <= s.through || through > s.sent || delivered <= s.delivered || delivered > through {
+		return
+	}
+	// Only a full window tells us that the producer needs more credit.
+	// Measure the wait for credit, excluding time spent idle by the producer.
+	stalled := s.waiting && time.Since(s.blockedAt) >= stallDelay
+	if stalled {
+		s.stats.Stalls++
+	}
+	gap := through-s.through > delivered-s.delivered
+	if stalled || gap {
+		if through > s.reducedThrough && s.stats.Window > minWindow {
+			// A delayed report can also reflect scheduling or reverse-path
+			// contention. Cut less aggressively than for a missing packet.
+			cut := s.stats.Window / 4
+			if gap {
+				cut = s.stats.Window / 2
+			}
+			s.stats.Window = max(minWindow, s.stats.Window-cut)
+			s.stats.Reductions++
+			s.reducedThrough = s.sent
+		}
+		s.growAfter = s.sent + s.stats.Window
+		s.constrained = false
+	} else if through >= s.growAfter {
+		if s.constrained {
+			s.stats.Window = min(maxWindow, s.stats.Window+s.stats.Window/4)
+			s.constrained = false
+		}
+		s.growAfter = through + s.stats.Window
+	}
+	s.through, s.delivered = through, delivered
+	s.stats.Reports++
+	s.delay = probeDelay
+	if s.waiting {
+		s.waiting = false
+		select {
+		case s.progress <- struct{}{}:
+		default:
+		}
+	}
+}
