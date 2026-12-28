@@ -192,7 +192,7 @@ func (r *runner) compare(title string, rounds []round) {
 				keys = append(keys, "tx-sent", "tx-tun-read", "tx-bind-send", "tx-bind-recv", "tx-tun-write", "tx-delivered")
 			}
 			keys = append(keys, "gvisor-rcvbuf", "gvisor-udp-rejected", "tx-if-unicast", "tx-if-discards", "tx-if-errors", "last-first-us", "tx-first-wait-us", "tx-matched", "starved", "sched-max-lower-us")
-			keys = append(keys, "feedback-sent", "feedback-reports", "feedback/1k", "window-mean", "window-cuts", "window-waits", "window-stalls", "probes")
+			keys = append(keys, "feedback-sent", "feedback-attached", "feedback-delay-us", "estimated-pps", "feedback-reports", "feedback/1k", "window-mean", "window-cuts", "window-waits", "window-stalls", "probes")
 			for _, key := range keys {
 				var values, changes []float64
 				for _, group := range paired {
@@ -341,7 +341,7 @@ func main() {
 	order := [][]string{{"master", "branch"}, {"branch", "master"}}
 	switch os.Getenv("WINTUN_SUITE") {
 	case "transport":
-		r.suite("Duplex UDP with four streams per direction", "duplex", "^BenchmarkWintunDuplexRates$/^(default|combined|dualRIO|adaptive|slow|slow-adaptive|deepSocket)$", [][]string{{"branch"}}, 3, 44)
+		r.suite("Duplex UDP with four streams per direction", "duplex", "^BenchmarkWintunDuplexRates$/^(default|combined|dualRIO|adaptive|slow|slow-adaptive|piggyback|slow-piggyback|deepSocket)$", [][]string{{"branch"}}, 3, 54)
 		r.suite("Windows UDP to Wintun, external sender", "ingress", "^BenchmarkWintunIngress$", [][]string{{"branch"}, {"branch"}}, 0, 8)
 		r.suite("UDP socket buffers and bind types", "transport", "^BenchmarkWintunTransport$", [][]string{{"branch"}, {"branch"}}, 3, 20)
 	case "controlled":

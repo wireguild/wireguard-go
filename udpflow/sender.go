@@ -21,6 +21,7 @@ const (
 // Use one sending goroutine. Feedback and Stats may run concurrently.
 type Sender struct {
 	blockedAt                 time.Time
+	sample                    pathSample
 	progress                  chan struct{}
 	timer                     *time.Timer
 	stats                     Stats
@@ -34,6 +35,8 @@ type Sender struct {
 
 // Stats describes the current packet window and cumulative event counts.
 type Stats struct {
+	FeedbackDelay                                      time.Duration
+	PacketsPerSecond                                   float64
 	Window, Reports, Reductions, Probes, Waits, Stalls uint64
 }
 
@@ -60,6 +63,7 @@ func (s *Sender) Next(ctx context.Context) (uint64, error) {
 		}
 		if s.sent-s.through < s.stats.Window {
 			s.sent++
+			s.sampleSend()
 			return s.sent, nil
 		}
 		s.stats.Waits++
@@ -85,9 +89,12 @@ func (s *Sender) Next(ctx context.Context) (uint64, error) {
 			s.waiting = false
 			s.stats.Window = minWindow
 			s.stats.Probes++
+			s.sample = pathSample{}
+			s.stats.FeedbackDelay, s.stats.PacketsPerSecond = 0, 0
 			s.constrained = false
 			s.delay = min(2*s.delay, time.Second)
 			s.sent++
+			s.sampleSend()
 			s.growAfter = s.sent + s.stats.Window
 			return s.sent, nil
 		}
@@ -108,12 +115,17 @@ func (s *Sender) Feedback(through, delivered uint64) {
 	}
 	// Only a full window tells us that the producer needs more credit.
 	// Measure the wait for credit, excluding time spent idle by the producer.
-	stalled := s.waiting && time.Since(s.blockedAt) >= stallDelay
+	now := time.Now()
+	stalled := s.waiting && now.Sub(s.blockedAt) >= stallDelay
 	if stalled {
 		s.stats.Stalls++
 	}
 	gap := through-s.through > delivered-s.delivered
+	if !stalled && !gap {
+		s.sampleDelivery(through, delivered, now)
+	}
 	if stalled || gap {
+		s.sample = pathSample{}
 		if through > s.reducedThrough && s.stats.Window > minWindow {
 			// A delayed report can also reflect scheduling or reverse-path
 			// contention. Cut less aggressively than for a missing packet.
@@ -129,7 +141,7 @@ func (s *Sender) Feedback(through, delivered uint64) {
 		s.constrained = false
 	} else if through >= s.growAfter {
 		if s.constrained {
-			s.stats.Window = min(maxWindow, s.stats.Window+s.stats.Window/4)
+			s.stats.Window = s.nextWindow()
 			s.constrained = false
 		}
 		s.growAfter = through + s.stats.Window

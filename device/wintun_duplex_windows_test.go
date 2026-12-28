@@ -37,6 +37,8 @@ func BenchmarkWintunDuplexRates(b *testing.B) {
 		{"adaptive", 8, 2 << 20, 4096, true, true, 0, 0},
 		{"slow", 8, 2 << 20, 4096, true, true, 0, 0},
 		{"slow-adaptive", 8, 2 << 20, 4096, true, true, 0, 0},
+		{"piggyback", 8, 2 << 20, 4096, true, true, 0, 0},
+		{"slow-piggyback", 8, 2 << 20, 4096, true, true, 0, 0},
 		{"wide", 8, 2 << 20, 4096, true, true, 32, 0},
 		{"socket", 8, 2 << 20, 4096, true, true, 8, 4 << 20},
 		{"wideSocket", 8, 2 << 20, 4096, true, true, 32, 4 << 20},
@@ -80,15 +82,19 @@ func BenchmarkWintunDuplexRates(b *testing.B) {
 					continue
 				}
 				b.Run(fmt.Sprintf("bytes=%d-mbps=%d", tc.size, tc.mbps), func(b *testing.B) {
-					tx.Store(newStagePath(tc.size, port, streams, true))
-					rx.Store(newStagePath(tc.size, port, streams, false))
+					piggy := strings.HasSuffix(profile.name, "piggyback")
+					out, in := newStagePath(tc.size, port, streams, true), newStagePath(tc.size, port, streams, false)
+					out.piggyback, in.piggyback = piggy, piggy
+					tx.Store(out)
+					rx.Store(in)
 					defer func() {
 						tx.Swap(nil).report(b, "tx")
 						rx.Swap(nil).report(b, "rx")
 					}()
 					s := defaultLoadSchedule("udp", tc.mbps)
 					s.windowsBuffer = profile.buffer
-					s.adaptive = strings.HasSuffix(profile.name, "adaptive")
+					s.piggyback = piggy
+					s.adaptive = piggy || strings.HasSuffix(profile.name, "adaptive")
 					s.slow = slow
 					if profile.drain {
 						s.wait = p.stack.WaitForOutboundSpace

@@ -15,6 +15,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/pprof"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -79,6 +80,7 @@ func runWintunCase(b *testing.B, p wintunPair, port *uint16, network, direction 
 }
 
 type loadSchedule struct {
+	piggyback        bool
 	slow             bool
 	adaptive         bool
 	windowsBuffer    int
@@ -131,6 +133,11 @@ func runWithSchedule(b *testing.B, p wintunPair, port *uint16, network, directio
 			tx, rx := udpflow.NewSender(), udpflow.NewSender()
 			flows[i].control = &loadControl{sender: tx, opposite: rx}
 			flows[i+1].control = &loadControl{sender: rx, opposite: tx}
+			if schedule.piggyback {
+				a, b := flows[i].control, flows[i+1].control
+				a.outgoing, b.outgoing = udpflow.NewPiggyback(), udpflow.NewPiggyback()
+				a.incoming, b.incoming = b.outgoing, a.outgoing
+			}
 		}
 	}
 	// Arm the diagnostic peer only after the socket warmups. Its link
@@ -190,7 +197,7 @@ func observeUDPReceiver(b *testing.B, p wintunPair) func() {
 	}
 }
 
-func loadSockets(b *testing.B, p wintunPair, network string, port uint16) (net.Conn, net.Conn) {
+func loadSockets(b testing.TB, p wintunPair, network string, port uint16) (net.Conn, net.Conn) {
 	b.Helper()
 	local := net.ParseIP("192.0.2.1")
 	addr := netip.AddrPortFrom(netip.MustParseAddr("192.0.2.2"), port)
@@ -258,6 +265,9 @@ type loadFlow struct {
 
 func (f *loadFlow) send(ctx context.Context, stop *atomic.Bool, packet []byte, tcp bool, epoch time.Time, pace udpPacer) error {
 	var credit int64
+	if f.control != nil && f.control.incoming != nil {
+		packet = slices.Grow(packet, feedbackTrailer)
+	}
 	for !stop.Load() {
 		if pace.mbps != 0 {
 			if credit == 0 {
@@ -295,11 +305,19 @@ func (f *loadFlow) send(ctx context.Context, stop *atomic.Bool, packet []byte, t
 		if id == 1 {
 			f.firstSend = time.Now()
 		}
-		n, err := f.src.Write(packet)
+		data := packet
+		if c := f.control; c != nil && c.incoming != nil {
+			if high, count, ok := c.incoming.Take(); ok {
+				data = binary.LittleEndian.AppendUint64(data, high)
+				data = binary.LittleEndian.AppendUint64(data, count)
+				c.attached++
+			}
+		}
+		n, err := f.src.Write(data)
 		if err != nil {
 			return err
 		}
-		if n != len(packet) {
+		if n != len(data) {
 			return io.ErrShortWrite
 		}
 		if f.yieldEvery != 0 && id%f.yieldEvery == 0 {
@@ -315,7 +333,7 @@ func (f *loadFlow) send(ctx context.Context, stop *atomic.Bool, packet []byte, t
 }
 
 func (f *loadFlow) receive(stop *atomic.Bool, want []byte, tcp bool, ready *sync.WaitGroup) error {
-	buf := make([]byte, len(want)+1)
+	buf := make([]byte, len(want)+feedbackTrailer+1)
 	var seen []uint64
 	f.firstRead = time.Now()
 	ready.Done()
@@ -340,6 +358,10 @@ func (f *loadFlow) receive(stop *atomic.Bool, want []byte, tcp bool, ready *sync
 			f.control.opposite.Feedback(binary.LittleEndian.Uint64(buf[8:]), binary.LittleEndian.Uint64(buf[16:]))
 			continue
 		}
+		trailer := f.control != nil && f.control.outgoing != nil && n == len(want)+feedbackTrailer
+		if trailer {
+			n -= feedbackTrailer
+		}
 		if n != len(want) || !bytes.Equal(buf[16:n], want[16:]) {
 			return fmt.Errorf("invalid payload of %d bytes", n)
 		}
@@ -361,6 +383,9 @@ func (f *loadFlow) receive(stop *atomic.Bool, want []byte, tcp bool, ready *sync
 				return fmt.Errorf("duplicate UDP sequence %d", id)
 			}
 			seen[id/64] |= mask
+		}
+		if trailer {
+			f.control.opposite.Feedback(binary.LittleEndian.Uint64(buf[n:]), binary.LittleEndian.Uint64(buf[n+8:]))
 		}
 		if f.delivered == 0 {
 			f.firstID = id
@@ -407,8 +432,13 @@ func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool, mbps int
 	var ready sync.WaitGroup
 	ready.Add(len(flows))
 	start := make(chan struct{})
-	done := make(chan error, 2*len(flows))
+	workers := 2 * len(flows)
+	done := make(chan error, 3*len(flows))
 	for i, f := range flows {
+		if f.control != nil && f.control.outgoing != nil {
+			workers++
+			go func() { done <- f.runReports(ctx) }()
+		}
 		want := bytes.Repeat([]byte{byte(i + 1)}, size)
 		packet := bytes.Clone(want)
 		pace := newUDPPacer(mbps, size, len(flows), i)
@@ -450,7 +480,7 @@ func runWintunLoad(b *testing.B, flows []*loadFlow, size int, tcp bool, mbps int
 	b.ReportMetric(float64(delay.Microseconds()), "sched-max-lower-us")
 	timeout := time.NewTimer(10 * time.Second)
 	defer timeout.Stop()
-	for range 2 * len(flows) {
+	for range workers {
 		select {
 		case err := <-done:
 			checkWindows(b, err)

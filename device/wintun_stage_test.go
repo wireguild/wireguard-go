@@ -40,6 +40,7 @@ type stageCounter struct {
 }
 
 type stagePath struct {
+	piggyback                             bool
 	tunRead, bindSend, bindRecv, tunWrite stageCounter
 	innerSize, outerSize                  int
 	firstPort, endPort                    uint16
@@ -87,10 +88,18 @@ func (p *stagePath) report(b *testing.B, prefix string) {
 	}
 }
 
+// The optional two-counter trailer adds exactly one WireGuard padding
+// block for both tested payload sizes, which remain below the tunnel MTU.
+const feedbackTrailer = 16
+
+func (p *stagePath) matchesSize(n, base int) bool {
+	return n == base || (p.piggyback && n == base+feedbackTrailer)
+}
+
 // loadSockets uses IPv4 UDP without options. Ignore address setup, echo,
 // socket warmups and traffic from previous streams.
 func (p *stagePath) inner(packet []byte) bool {
-	if len(packet) != p.innerSize || packet[0] != 0x45 || packet[9] != 17 {
+	if !p.matchesSize(len(packet), p.innerSize) || packet[0] != 0x45 || packet[9] != 17 {
 		return false
 	}
 	port := binary.BigEndian.Uint16(packet[p.portOffset:])
@@ -100,7 +109,7 @@ func (p *stagePath) inner(packet []byte) bool {
 // The outer header cannot identify UDP ports. Use the isolated pair's
 // padded data size and type to exclude handshakes and keepalives.
 func (p *stagePath) outer(packet []byte) bool {
-	return len(packet) == p.outerSize && binary.LittleEndian.Uint32(packet) == MessageTransportType
+	return p.matchesSize(len(packet), p.outerSize) && binary.LittleEndian.Uint32(packet) == MessageTransportType
 }
 
 type stageTun struct {
@@ -113,7 +122,7 @@ func (t stageTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	if p := t.out.Load(); p != nil {
 		var count uint64
 		for i := range n {
-			if sizes[i] == p.innerSize && p.inner(bufs[i][offset:offset+sizes[i]]) {
+			if p.inner(bufs[i][offset : offset+sizes[i]]) {
 				count++
 				p.markFirst(p.firstRead, bufs[i][offset:offset+sizes[i]])
 			}
@@ -188,7 +197,7 @@ func (s stageBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 			if p := s.in.Load(); p != nil {
 				var count uint64
 				for i := range n {
-					if sizes[i] == p.outerSize && p.outer(bufs[i][:sizes[i]]) {
+					if p.outer(bufs[i][:sizes[i]]) {
 						count++
 					}
 				}
@@ -245,5 +254,23 @@ func TestWintunStageFilters(t *testing.T) {
 	outer[0] = MessageInitiationType
 	if tx.outer(outer) {
 		t.Fatal("non-transport traffic counted")
+	}
+}
+
+func TestPiggybackStageSizes(t *testing.T) {
+	for _, size := range []int{64, 1300} {
+		p := newStagePath(size, 31000, 1, true)
+		trailer := newStagePath(size+feedbackTrailer, 31000, 1, true)
+		standalone := newStagePath(24, 31000, 1, true)
+		if p.matchesSize(trailer.outerSize, p.outerSize) {
+			t.Fatal("unexpected trailer in ordinary profile")
+		}
+		p.piggyback = true
+		for _, path := range []*stagePath{p, trailer, standalone} {
+			want := path != standalone
+			if p.matchesSize(path.innerSize, p.innerSize) != want || p.matchesSize(path.outerSize, p.outerSize) != want {
+				t.Fatalf("incorrect stage counts for %d-byte payload with inner length %d", size, path.innerSize)
+			}
+		}
 	}
 }
