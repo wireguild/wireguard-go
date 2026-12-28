@@ -7,11 +7,12 @@ const packetsPerRing = 1024
 // rioSlots tracks the free slots of one registered buffer. RIO can complete
 // requests out of order. The request context always identifies the slot.
 type rioSlots struct {
-	free      [packetsPerRing]uint16
+	free      []uint16
 	available int
 }
 
-func (s *rioSlots) reset() {
+func (s *rioSlots) reset(size int) {
+	s.free = make([]uint16, size)
 	for i := range s.free {
 		s.free[i] = uint16(i)
 	}

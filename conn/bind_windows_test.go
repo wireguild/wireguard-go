@@ -17,7 +17,12 @@ var rioBatchSizes = []int{1, 8, 16, 32, 64}
 
 func openWinRing(tb testing.TB, size int) (*WinRingBind, []ReceiveFunc, []Endpoint) {
 	tb.Helper()
-	b, err := NewWinRingBindWithBatchSize(size)
+	return openWinRingQueue(tb, size, 0)
+}
+
+func openWinRingQueue(tb testing.TB, size, depth int) (*WinRingBind, []ReceiveFunc, []Endpoint) {
+	tb.Helper()
+	b, err := NewWinRingBindWithQueueSize(size, depth)
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -62,6 +67,54 @@ func TestWinRingBatchSize(t *testing.T) {
 	}
 }
 
+func TestWinRingQueue(t *testing.T) {
+	for _, depth := range []int{-1, 1, 63, 8193} {
+		if _, err := NewWinRingBindWithQueueSize(1, depth); err == nil {
+			t.Errorf("accepted depth %d", depth)
+		}
+	}
+	// The batch crosses the ring boundary on the third send.
+	const depth, batch = 65, 32
+	bind, fns, dst := openWinRingQueue(t, batch, depth)
+	tx, rx := rioBuffers(batch, 128), rioBuffers(batch, 128)
+	sizes, eps := make([]int, batch), make([]Endpoint, batch)
+	for range 3 {
+		if err := bind.Send(tx, dst[0]); err != nil {
+			t.Fatal(err)
+		}
+		for left := batch; left > 0; {
+			n, err := fns[0](rx, sizes, eps)
+			if err != nil || n < 1 || n > left {
+				t.Fatalf("receive (%d, %v)", n, err)
+			}
+			left -= n
+		}
+	}
+	stats := bind.Stats()
+	r, s := stats.IPv4.RX, stats.IPv4.TX
+	if r.Capacity != depth || r.HighWater != depth || r.Outstanding != depth || r.Completions != 3*batch || r.CompletionErrors+r.SubmitErrors+r.DequeueErrors != 0 {
+		t.Fatalf("unexpected RX: %+v", r)
+	}
+	if s.Capacity != depth || s.HighWater != depth || s.Completions == 0 || s.Completions+uint64(s.Outstanding) != 3*batch || s.CompletionErrors+s.SubmitErrors+s.DequeueErrors != 0 {
+		t.Fatalf("unexpected TX: %+v", s)
+	}
+	if stats.IPv6.RX.Outstanding != depth || stats.IPv6.RX.Completions != 0 || stats.IPv6.TX.Outstanding != 0 {
+		t.Fatalf("unexpected IPv6 counters: %+v", stats.IPv6)
+	}
+	if err := bind.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if closed := bind.Stats().IPv4; closed.TX.Outstanding != 0 || closed.RX.Outstanding != 0 {
+		t.Fatalf("pending after close: %+v", closed)
+	}
+	if _, _, err := bind.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	if reopened := bind.Stats().IPv4; reopened.RX.Completions != 0 || reopened.TX.HighWater != 0 {
+		t.Fatalf("stale counters: %+v", reopened)
+	}
+}
+
 func rioBuffers(count, length int) [][]byte {
 	bufs := make([][]byte, count)
 	for i := range bufs {
@@ -79,6 +132,9 @@ func TestWinRingLoopback(t *testing.T) {
 			}
 			if err := bind.Send([][]byte{make([]byte, bytesPerPacket+1)}, dst[0]); !errors.Is(err, io.ErrShortBuffer) {
 				t.Fatalf("oversize send: %v", err)
+			}
+			if s := bind.Stats().IPv4; s.TX.Oversized != 1 || s.RX.Capacity != packetsPerRing {
+				t.Fatalf("default queue: %+v", s)
 			}
 			tx, rx := rioBuffers(size, 128), rioBuffers(size, 128)
 			sizes, eps := make([]int, size), make([]Endpoint, size)
@@ -162,6 +218,10 @@ func TestWinRingClose(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}
+	// Sampling must not need either reader's queue lock.
+	if s := bind.Stats(); s.IPv4.RX.Outstanding != packetsPerRing || s.IPv6.RX.Outstanding != packetsPerRing {
+		t.Fatalf("blocked receivers: %+v", s)
+	}
 	if err := bind.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -181,32 +241,38 @@ func TestWinRingClose(t *testing.T) {
 }
 
 func BenchmarkWinRingLoopback(b *testing.B) {
-	for _, size := range rioBatchSizes {
-		for _, length := range []int{64, 1420} {
-			b.Run(fmt.Sprintf("batch=%d/bytes=%d", size, length), func(b *testing.B) {
-				bind, fns, dst := openWinRing(b, size)
-				tx, rx := rioBuffers(size, length), rioBuffers(size, length)
-				sizes, eps := make([]int, size), make([]Endpoint, size)
-				b.ReportAllocs()
-				b.SetBytes(int64(size * length))
-				var reads int64
-				for b.Loop() {
-					if err := bind.Send(tx, dst[0]); err != nil {
-						b.Fatal(err)
-					}
-					for left := size; left > 0; {
-						n, err := fns[0](rx, sizes, eps)
-						if err != nil || n < 1 || n > left {
-							b.Fatalf("receive (%d, %v)", n, err)
+	for _, depth := range []int{256, packetsPerRing, 4096} {
+		for _, size := range rioBatchSizes {
+			for _, length := range []int{64, 1420} {
+				b.Run(fmt.Sprintf("batch=%d/bytes=%d/depth=%d", size, length, depth), func(b *testing.B) {
+					bind, fns, dst := openWinRingQueue(b, size, depth)
+					tx, rx := rioBuffers(size, length), rioBuffers(size, length)
+					sizes, eps := make([]int, size), make([]Endpoint, size)
+					b.ReportAllocs()
+					b.SetBytes(int64(size * length))
+					var reads int64
+					for b.Loop() {
+						if err := bind.Send(tx, dst[0]); err != nil {
+							b.Fatal(err)
 						}
-						left -= n
-						reads++
+						for left := size; left > 0; {
+							n, err := fns[0](rx, sizes, eps)
+							if err != nil || n < 1 || n > left {
+								b.Fatalf("receive (%d, %v)", n, err)
+							}
+							left -= n
+							reads++
+						}
 					}
-				}
-				packets := float64(b.N) * float64(size)
-				b.ReportMetric(packets/b.Elapsed().Seconds(), "packets/s")
-				b.ReportMetric(packets/float64(reads), "packets/read")
-			})
+					packets := float64(b.N) * float64(size)
+					b.ReportMetric(packets/b.Elapsed().Seconds(), "packets/s")
+					b.ReportMetric(packets/float64(reads), "packets/read")
+					stats := bind.Stats().IPv4
+					b.ReportMetric(float64(stats.TX.Waits)/packets, "tx-waits/packet")
+					b.ReportMetric(float64(stats.RX.Waits)/packets, "rx-waits/packet")
+					b.ReportMetric(float64(stats.TX.CompletionErrors), "tx-errors")
+				})
+			}
 		}
 	}
 }
