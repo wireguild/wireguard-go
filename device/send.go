@@ -50,7 +50,6 @@ type QueueOutboundElement struct {
 	packet       []byte                // slice of "buffer" (always!)
 	nonce        uint64                // nonce for encryption
 	keypair      *Keypair              // keypair for encryption
-	peer         *Peer                 // related peer
 }
 
 type QueueOutboundElementsContainer struct {
@@ -63,7 +62,7 @@ func (device *Device) NewOutboundElement() *QueueOutboundElement {
 	elem.buffer = device.GetMessageBuffer()
 	elem.nonce = 0
 	elem.trafficClass = 0
-	// keypair and peer were cleared (if necessary) by clearPointers.
+	// keypair was cleared (if necessary) by clearPointers.
 	return elem
 }
 
@@ -75,7 +74,6 @@ func (elem *QueueOutboundElement) clearPointers() {
 	elem.buffer = nil
 	elem.packet = nil
 	elem.keypair = nil
-	elem.peer = nil
 }
 
 /* Queues a keepalive if no packets are queued for peer
@@ -219,7 +217,7 @@ func (device *Device) RoutineReadFromTUN() {
 		readErr     error
 		elems       = make([]*QueueOutboundElement, batchSize)
 		bufs        = make([][]byte, batchSize)
-		elemsByPeer = make(map[*Peer]*QueueOutboundElementsContainer, batchSize)
+		elemsByPeer peerBatches[QueueOutboundElementsContainer]
 		count       = 0
 		sizes       = make([]int, batchSize)
 		offset      = MessageTransportHeaderSize
@@ -277,17 +275,17 @@ func (device *Device) RoutineReadFromTUN() {
 			if device.trafficBind != nil {
 				elem.trafficClass = innerTrafficClass(elem.packet)
 			}
-			elemsForPeer, ok := elemsByPeer[peer]
-			if !ok {
-				elemsForPeer = device.GetOutboundElementsContainer()
-				elemsByPeer[peer] = elemsForPeer
+			slot := elemsByPeer.slot(peer)
+			if slot.container == nil {
+				slot.container = device.GetOutboundElementsContainer()
 			}
-			elemsForPeer.elems = append(elemsForPeer.elems, elem)
+			slot.container.elems = append(slot.container.elems, elem)
 			elems[i] = device.NewOutboundElement()
 			bufs[i] = elems[i].buffer[:]
 		}
 
-		for peer, elemsForPeer := range elemsByPeer {
+		for _, group := range elemsByPeer.groups {
+			peer, elemsForPeer := group.peer, group.container
 			if peer.isRunning.Load() {
 				peer.StagePackets(elemsForPeer)
 				peer.SendStagedPackets()
@@ -298,8 +296,8 @@ func (device *Device) RoutineReadFromTUN() {
 				}
 				device.PutOutboundElementsContainer(elemsForPeer)
 			}
-			delete(elemsByPeer, peer)
 		}
+		elemsByPeer.reset()
 
 		if readErr != nil {
 			if errors.Is(readErr, tun.ErrTooManySegments) {
@@ -339,6 +337,21 @@ func (peer *Peer) StagePackets(elems *QueueOutboundElementsContainer) {
 	}
 }
 
+// reserveNonces claims a contiguous range without crossing the rejection
+// limit, even if another sender or ExpireCurrentKeypairs races with us.
+func (kp *Keypair) reserveNonces(size int) (first uint64, count int) {
+	for {
+		first = kp.sendNonce.Load()
+		if first >= RejectAfterMessages {
+			return first, 0
+		}
+		n := min(uint64(size), RejectAfterMessages-first)
+		if kp.sendNonce.CompareAndSwap(first, first+n) {
+			return first, int(n)
+		}
+	}
+}
+
 func (peer *Peer) SendStagedPackets() {
 top:
 	if len(peer.queue.staged) == 0 || !peer.device.isUp() {
@@ -355,28 +368,18 @@ top:
 		var elemsContainerOOO *QueueOutboundElementsContainer
 		select {
 		case elemsContainer := <-peer.queue.staged:
-			i := 0
-			for _, elem := range elemsContainer.elems {
-				elem.peer = peer
-				elem.nonce = keypair.sendNonce.Add(1) - 1
-				if elem.nonce >= RejectAfterMessages {
-					keypair.sendNonce.Store(RejectAfterMessages)
-					if elemsContainerOOO == nil {
-						elemsContainerOOO = peer.device.GetOutboundElementsContainer()
-					}
-					elemsContainerOOO.elems = append(elemsContainerOOO.elems, elem)
-					continue
-				} else {
-					elemsContainer.elems[i] = elem
-					i++
-				}
-
+			first, count := keypair.reserveNonces(len(elemsContainer.elems))
+			for i, elem := range elemsContainer.elems[:count] {
+				elem.nonce = first + uint64(i)
 				elem.keypair = keypair
 			}
 			elemsContainer.Lock()
-			elemsContainer.elems = elemsContainer.elems[:i]
-
-			if elemsContainerOOO != nil {
+			if count < len(elemsContainer.elems) {
+				elemsContainerOOO = peer.device.GetOutboundElementsContainer()
+				tail := elemsContainer.elems[count:]
+				elemsContainerOOO.elems = append(elemsContainerOOO.elems, tail...)
+				clear(tail)
+				elemsContainer.elems = elemsContainer.elems[:count]
 				peer.StagePackets(elemsContainerOOO) // XXX: Out of order, but we can't front-load go chans
 			}
 
@@ -429,10 +432,7 @@ func calculatePaddingSize(packetSize, mtu int) int {
 	if lastUnit > mtu {
 		lastUnit %= mtu
 	}
-	paddedSize := ((lastUnit + PaddingMultiple - 1) & ^(PaddingMultiple - 1))
-	if paddedSize > mtu {
-		paddedSize = mtu
-	}
+	paddedSize := min(((lastUnit + PaddingMultiple - 1) & ^(PaddingMultiple - 1)), mtu)
 	return paddedSize - lastUnit
 }
 
@@ -543,8 +543,7 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 		}
 		device.PutOutboundElementsContainer(elemsContainer)
 		if err != nil {
-			var errGSO conn.ErrUDPGSODisabled
-			if errors.As(err, &errGSO) {
+			if errGSO, ok := errors.AsType[conn.ErrUDPGSODisabled](err); ok {
 				device.log.Verbosef(err.Error())
 				err = errGSO.RetryErr
 			}

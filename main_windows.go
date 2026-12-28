@@ -9,13 +9,13 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 
 	"golang.org/x/sys/windows"
 
 	"github.com/wireguild/wireguard-go/conn"
 	"github.com/wireguild/wireguard-go/device"
 	"github.com/wireguild/wireguard-go/ipc"
-
 	"github.com/wireguild/wireguard-go/tun"
 )
 
@@ -23,6 +23,28 @@ const (
 	ExitSetupSuccess = 0
 	ExitSetupFailed  = 1
 )
+
+func windowsTransport(value string) (conn.Bind, tun.WintunOptions, error) {
+	batch := 1
+	if value != "" {
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return nil, tun.WintunOptions{}, err
+		}
+		batch = n
+	}
+	bind, err := conn.NewWinRingBindWithBatchSize(batch)
+	if err != nil {
+		return nil, tun.WintunOptions{}, err
+	}
+	// Match the actual bind, including the single-packet Winsock fallback.
+	return bind, tun.WintunOptions{
+		RequestedGUID:        tun.WintunStaticRequestedGUID,
+		MTU:                  device.DefaultMTU,
+		RestartOnInvalidData: true,
+		BatchSize:            bind.BatchSize(),
+	}, nil
+}
 
 func main() {
 	if len(os.Args) != 2 {
@@ -38,9 +60,15 @@ func main() {
 	)
 	logger.Verbosef("Starting wireguard-go version %s", Version)
 
-	tun, err := tun.CreateTUN(interfaceName, 0)
+	bind, opts, err := windowsTransport(os.Getenv("WG_WINDOWS_BATCH_SIZE"))
+	if err != nil {
+		logger.Errorf("Invalid WG_WINDOWS_BATCH_SIZE: %v", err)
+		os.Exit(ExitSetupFailed)
+	}
+	logger.Verbosef("Windows batch size: %d", opts.BatchSize)
+	nic, err := tun.CreateTUNWithOptions(interfaceName, opts)
 	if err == nil {
-		realInterfaceName, err2 := tun.Name()
+		realInterfaceName, err2 := nic.Name()
 		if err2 == nil {
 			interfaceName = realInterfaceName
 		}
@@ -49,7 +77,7 @@ func main() {
 		os.Exit(ExitSetupFailed)
 	}
 
-	device := device.NewDevice(tun, conn.NewDefaultBind(), logger)
+	device := device.NewDevice(nic, bind, logger)
 	err = device.Up()
 	if err != nil {
 		logger.Errorf("Failed to bring up device: %v", err)

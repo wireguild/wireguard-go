@@ -6,7 +6,6 @@
 package netstack
 
 import (
-	"context"
 	"io"
 	"os"
 	"syscall"
@@ -32,32 +31,41 @@ func (t *netTun) Events() <-chan tun.Event {
 }
 
 func (t *netTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
-	if len(bufs) == 0 || len(sizes) == 0 || offset < 0 || offset > len(bufs[0]) {
+	limit := min(t.batchSize, len(bufs))
+	if limit == 0 || len(sizes) < limit || offset < 0 {
 		return 0, os.ErrInvalid
 	}
-	// Endpoint.Close wakes pending reads. Read directly from the endpoint
-	// instead of copying each packet to a second queue in a notification.
-	pkt := t.ep.ReadContext(context.Background())
-	if pkt == nil {
+	for _, buf := range bufs[:limit] {
+		if offset > len(buf) {
+			return 0, os.ErrInvalid
+		}
+	}
+	pkt, ok := <-t.ep.queue
+	if !ok {
 		return 0, os.ErrClosed
 	}
-	defer pkt.DecRef()
-	dst := bufs[0][offset:]
-	if len(dst) < pkt.Size() {
-		return 0, io.ErrShortBuffer
-	}
-	views, skip := pkt.AsViewList()
-	n := 0
-	for v := views.Front(); v != nil; v = v.Next() {
-		if skip >= v.Size() {
-			skip -= v.Size()
-			continue
+	defer t.ep.notifySenders()
+	for i := range limit {
+		if i > 0 {
+			select {
+			case pkt, ok = <-t.ep.queue:
+				if !ok {
+					return i, nil
+				}
+			default:
+				return i, nil
+			}
 		}
-		n += copy(dst[n:], v.AsSlice()[skip:])
-		skip = 0
+		dst := bufs[i][offset:]
+		if int64(len(dst)) < pkt.Size() {
+			pkt.Release()
+			return i, io.ErrShortBuffer
+		}
+		// ReadAt also reports EOF on a complete read.
+		sizes[i], _ = pkt.ReadAt(dst, 0)
+		pkt.Release()
 	}
-	sizes[0] = n
-	return 1, nil
+	return limit, nil
 }
 
 func (t *netTun) Write(bufs [][]byte, offset int) (int, error) {
@@ -104,5 +112,5 @@ func (t *netTun) MTU() (int, error) {
 }
 
 func (t *netTun) BatchSize() int {
-	return 1
+	return t.batchSize
 }

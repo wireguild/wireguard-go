@@ -7,12 +7,15 @@ package conn
 
 import (
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -21,7 +24,7 @@ import (
 )
 
 const (
-	packetsPerRing = 1024
+	maxRIOBatch    = 64
 	bytesPerPacket = 2048 - 32
 	receiveSpins   = 15
 )
@@ -32,58 +35,115 @@ type ringPacket struct {
 }
 
 type ringBuffer struct {
-	packets    uintptr
-	head, tail uint32
+	packets    []ringPacket
+	slots      rioSlots
+	counters   rioCounters
+	results    [maxRIOBatch]winrio.Result
 	id         winrio.BufferId
 	iocp       windows.Handle
-	isFull     bool
 	cq         winrio.Cq
 	mu         sync.Mutex
 	overlapped windows.Overlapped
 }
 
-func (rb *ringBuffer) Push() *ringPacket {
-	for rb.isFull {
-		panic("ring is full")
-	}
-	ret := (*ringPacket)(unsafe.Pointer(rb.packets + (uintptr(rb.tail%packetsPerRing) * unsafe.Sizeof(ringPacket{}))))
-	rb.tail += 1
-	if rb.tail%packetsPerRing == rb.head%packetsPerRing {
-		rb.isFull = true
-	}
-	return ret
-}
-
-func (rb *ringBuffer) Return(count uint32) {
-	if rb.head%packetsPerRing == rb.tail%packetsPerRing && !rb.isFull {
-		return
-	}
-	rb.head += count
-	rb.isFull = false
+func (ring *ringBuffer) buffers(id uint16, length int) (data, address winrio.Buffer) {
+	offset := uint32(id) * uint32(unsafe.Sizeof(ringPacket{}))
+	address = winrio.Buffer{Id: ring.id, Offset: offset, Length: uint32(unsafe.Sizeof(WinRingEndpoint{}))}
+	data = winrio.Buffer{Id: ring.id, Offset: offset + address.Length, Length: uint32(length)}
+	return
 }
 
 type afWinRingBind struct {
-	sock      windows.Handle
-	rx, tx    ringBuffer
-	rq        winrio.Rq
-	mu        sync.Mutex
-	blackhole bool
+	sock       windows.Handle
+	rx, tx     ringBuffer
+	rq         winrio.Rq
+	mu         sync.Mutex
+	blackhole  atomic.Bool
+	receiveErr error
+
+	receiveBufferBytes, sendBufferBytes int
 }
 
 // WinRingBind uses Windows registered I/O for fast ring buffered networking.
 type WinRingBind struct {
-	v4, v6 afWinRingBind
-	mu     sync.RWMutex
-	isOpen atomic.Uint32 // 0, 1, or 2
+	v4, v6    afWinRingBind
+	mu        sync.RWMutex
+	isOpen    atomic.Bool
+	lifecycle sync.Mutex // serialize Open and Close without blocking wakeups
+	receiver  *winRingReceiver
+	options   WinRingOptions
 }
 
 func NewDefaultBind() Bind { return NewWinRingBind() }
 
 func NewWinRingBind() Bind {
-	if !winrio.Initialize() {
-		return NewStdNetBind()
+	bind, _ := NewWinRingBindWithBatchSize(1)
+	return bind
+}
+
+// NewWinRingBindWithBatchSize accepts batch sizes 1, 8, 16, 32, and 64. As with
+// NewWinRingBind, callers must consult BatchSize on the fallback StdNetBind.
+func NewWinRingBindWithBatchSize(size int) (Bind, error) {
+	return NewWinRingBindWithQueueSize(size, 0)
+}
+
+// NewWinRingBindWithQueueSize sets the number of registered 2 KiB slots per
+// direction per address family. Zero selects 1024. The four rings together
+// reserve 512 KiB to 64 MiB. The standard fallback bind ignores queueSize.
+func NewWinRingBindWithQueueSize(batchSize, queueSize int) (Bind, error) {
+	if batchSize == 0 {
+		return nil, fmt.Errorf("unsupported RIO batch size %d", batchSize)
 	}
-	return new(WinRingBind)
+	return NewWinRingBindWithOptions(WinRingOptions{BatchSize: batchSize, QueueSize: queueSize})
+}
+
+// WinRingOptions configures both address families on every RIO Open.
+// Zero values select a single packet, 1024 slots per ring and system
+// socket buffer defaults. Socket buffers are measured in bytes.
+type WinRingOptions struct {
+	BatchSize int
+	QueueSize int
+	// ReceiveQueueSize overrides QueueSize for RX only. Each additional
+	// slot costs 2 KiB per family. Zero inherits QueueSize.
+	ReceiveQueueSize  int
+	ReceiveBufferSize int
+	SendBufferSize    int
+	// ReceiveBatchQueue enables ordered read-ahead in the WireGuard device.
+	// Zero processes batches inline. Accepts up to 64 batches per family.
+	ReceiveBatchQueue int
+}
+
+// NewWinRingBindWithOptions creates a registered I/O bind. The standard
+// fallback ignores RIO options. Check WinRingBind.Stats after Open for
+// the buffer sizes actually granted by Winsock.
+func NewWinRingBindWithOptions(opts WinRingOptions) (Bind, error) {
+	if opts.BatchSize == 0 {
+		opts.BatchSize = 1
+	}
+	for _, size := range []int{opts.ReceiveBufferSize, opts.SendBufferSize} {
+		if size < 0 || size > 1<<31-1 {
+			return nil, fmt.Errorf("invalid RIO socket buffer size %d", size)
+		}
+	}
+	if opts.ReceiveBatchQueue < 0 || opts.ReceiveBatchQueue > 64 {
+		return nil, fmt.Errorf("unsupported RIO receive batch queue %d", opts.ReceiveBatchQueue)
+	}
+	batchSize, queueSize := opts.BatchSize, opts.QueueSize
+	if queueSize != 0 && (queueSize < 64 || queueSize > 8192) {
+		return nil, fmt.Errorf("unsupported RIO queue size %d", queueSize)
+	}
+	if n := opts.ReceiveQueueSize; n != 0 && (n < 64 || n > 16384) {
+		return nil, fmt.Errorf("unsupported RIO receive queue size %d", n)
+	}
+	switch batchSize {
+	case 1, 8, 16, 32, 64:
+	default:
+		return nil, fmt.Errorf("unsupported RIO batch size %d", batchSize)
+	}
+	if !winrio.Initialize() {
+		return NewStdNetBind(), nil
+	}
+	return &WinRingBind{options: opts}, nil
 }
 
 type WinRingEndpoint struct {
@@ -192,39 +252,73 @@ func (ring *ringBuffer) CloseAndZero() {
 		winrio.DeregisterBuffer(ring.id)
 		ring.id = 0
 	}
-	if ring.packets != 0 {
-		windows.VirtualFree(ring.packets, 0, windows.MEM_RELEASE)
-		ring.packets = 0
+	if ring.packets != nil {
+		windows.VirtualFree(uintptr(unsafe.Pointer(&ring.packets[0])), 0, windows.MEM_RELEASE)
+		ring.packets = nil
 	}
-	ring.head = 0
-	ring.tail = 0
-	ring.isFull = false
+	ring.overlapped = windows.Overlapped{}
 }
 
-func (bind *afWinRingBind) CloseAndZero() {
-	bind.rx.CloseAndZero()
-	bind.tx.CloseAndZero()
+// Closesocket cancels outstanding requests asynchronously. Keep both queues
+// and registered buffers alive until all requests have completed.
+func (ring *ringBuffer) drain(deadline time.Time) error {
+	if ring.cq == 0 {
+		return nil
+	}
+	for ring.slots.available < len(ring.slots.free) {
+		n := winrio.DequeueCompletion(ring.cq, ring.results[:])
+		if n == 0 {
+			if time.Now().After(deadline) {
+				return fmt.Errorf("waiting for %d RIO completions: %w", len(ring.slots.free)-ring.slots.available, windows.Errno(windows.WAIT_TIMEOUT))
+			}
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		ring.slots.available += int(n)
+		ring.updateOccupancy()
+	}
+	return nil
+}
+
+func (bind *afWinRingBind) CloseAndZero(deadline time.Time) error {
 	if bind.sock != 0 {
-		windows.CloseHandle(bind.sock)
+		if err := windows.Closesocket(bind.sock); err != nil {
+			return err
+		}
 		bind.sock = 0
 	}
-	bind.blackhole = false
+	if err := bind.rx.drain(deadline); err != nil {
+		return err
+	}
+	if err := bind.tx.drain(deadline); err != nil {
+		return err
+	}
+	bind.rx.CloseAndZero()
+	bind.tx.CloseAndZero()
+	bind.rq = 0
+	bind.receiveErr = nil
+	bind.blackhole.Store(false)
+	return nil
 }
 
-func (bind *WinRingBind) closeAndZero() {
-	bind.isOpen.Store(0)
-	bind.v4.CloseAndZero()
-	bind.v6.CloseAndZero()
+func (bind *WinRingBind) closeAndZero() error {
+	bind.receiver = nil
+	// If cancellation stalls, retain registered memory and retry cleanup
+	// on the next Close or Open. Never free a buffer still owned by RIO.
+	deadline := time.Now().Add(5 * time.Second)
+	return errors.Join(bind.v4.CloseAndZero(deadline), bind.v6.CloseAndZero(deadline))
 }
 
-func (ring *ringBuffer) Open() error {
-	var err error
-	packetsLen := unsafe.Sizeof(ringPacket{}) * packetsPerRing
-	ring.packets, err = windows.VirtualAlloc(0, packetsLen, windows.MEM_COMMIT|windows.MEM_RESERVE, windows.PAGE_READWRITE)
+func (ring *ringBuffer) Open(size int) error {
+	ring.counters = rioCounters{}
+	ring.slots.reset(size)
+	packetsLen := unsafe.Sizeof(ringPacket{}) * uintptr(size)
+	base, err := windows.VirtualAlloc(0, packetsLen, windows.MEM_COMMIT|windows.MEM_RESERVE, windows.PAGE_READWRITE)
 	if err != nil {
 		return err
 	}
-	ring.id, err = winrio.RegisterPointer(unsafe.Pointer(ring.packets), uint32(packetsLen))
+	ring.packets = unsafe.Slice((*ringPacket)(unsafe.Pointer(base)), size)
+	ring.id, err = winrio.RegisterPointer(unsafe.Pointer(&ring.packets[0]), uint32(packetsLen))
 	if err != nil {
 		return err
 	}
@@ -232,28 +326,46 @@ func (ring *ringBuffer) Open() error {
 	if err != nil {
 		return err
 	}
-	ring.cq, err = winrio.CreateIOCPCompletionQueue(packetsPerRing, ring.iocp, 0, &ring.overlapped)
+	ring.cq, err = winrio.CreateIOCPCompletionQueue(uint32(size), ring.iocp, 0, &ring.overlapped)
 	if err != nil {
 		return err
 	}
 	return nil
 }
 
-func (bind *afWinRingBind) Open(family int32, sa windows.Sockaddr) (windows.Sockaddr, error) {
-	var err error
-	bind.sock, err = winrio.Socket(family, windows.SOCK_DGRAM, windows.IPPROTO_UDP)
+func (bind *afWinRingBind) Open(family int32, sa windows.Sockaddr, opts WinRingOptions) (windows.Sockaddr, error) {
+	sock, err := winrio.Socket(family, windows.SOCK_DGRAM, windows.IPPROTO_UDP)
 	if err != nil {
 		return nil, err
 	}
-	err = bind.rx.Open()
+	bind.sock = sock
+	size := opts.QueueSize
+	if size == 0 {
+		size = packetsPerRing
+	}
+	if opts.ReceiveBufferSize != 0 {
+		if err := windows.SetsockoptInt(sock, windows.SOL_SOCKET, windows.SO_RCVBUF, opts.ReceiveBufferSize); err != nil {
+			return nil, fmt.Errorf("RIO SO_RCVBUF: %w", err)
+		}
+	}
+	if opts.SendBufferSize != 0 {
+		if err := windows.SetsockoptInt(sock, windows.SOL_SOCKET, windows.SO_SNDBUF, opts.SendBufferSize); err != nil {
+			return nil, fmt.Errorf("RIO SO_SNDBUF: %w", err)
+		}
+	}
+	rxSize := opts.ReceiveQueueSize
+	if rxSize == 0 {
+		rxSize = size
+	}
+	err = bind.rx.Open(rxSize)
 	if err != nil {
 		return nil, err
 	}
-	err = bind.tx.Open()
+	err = bind.tx.Open(size)
 	if err != nil {
 		return nil, err
 	}
-	bind.rq, err = winrio.CreateRequestQueue(bind.sock, packetsPerRing, 1, packetsPerRing, 1, bind.rx.cq, bind.tx.cq, 0)
+	bind.rq, err = winrio.CreateRequestQueue(bind.sock, uint32(rxSize), 1, uint32(size), 1, bind.rx.cq, bind.tx.cq, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -265,251 +377,299 @@ func (bind *afWinRingBind) Open(family int32, sa windows.Sockaddr) (windows.Sock
 	if err != nil {
 		return nil, err
 	}
+	bind.receiveBufferBytes = socketBufferBytes(sock, windows.SO_RCVBUF)
+	bind.sendBufferBytes = socketBufferBytes(sock, windows.SO_SNDBUF)
 	return sa, nil
 }
 
 func (bind *WinRingBind) Open(port uint16) (recvFns []ReceiveFunc, selectedPort uint16, err error) {
-	bind.mu.Lock()
-	defer bind.mu.Unlock()
-	defer func() {
-		if err != nil {
-			bind.closeAndZero()
-		}
-	}()
-	if bind.isOpen.Load() != 0 {
+	bind.lifecycle.Lock()
+	defer bind.lifecycle.Unlock()
+	if bind.isOpen.Load() {
 		return nil, 0, ErrBindAlreadyOpen
 	}
+	bind.mu.Lock()
+	defer bind.mu.Unlock()
+	if err = bind.closeAndZero(); err != nil {
+		return nil, 0, err
+	}
+	defer func() {
+		if err != nil {
+			if cleanupErr := bind.closeAndZero(); cleanupErr != nil {
+				err = errors.Join(err, cleanupErr)
+			}
+		}
+	}()
 	var sa windows.Sockaddr
-	sa, err = bind.v4.Open(windows.AF_INET, &windows.SockaddrInet4{Port: int(port)})
+	sa, err = bind.v4.Open(windows.AF_INET, &windows.SockaddrInet4{Port: int(port)}, bind.options)
 	if err != nil {
 		return nil, 0, err
 	}
-	sa, err = bind.v6.Open(windows.AF_INET6, &windows.SockaddrInet6{Port: sa.(*windows.SockaddrInet4).Port})
+	sa, err = bind.v6.Open(windows.AF_INET6, &windows.SockaddrInet6{Port: sa.(*windows.SockaddrInet4).Port}, bind.options)
 	if err != nil {
 		return nil, 0, err
 	}
 	selectedPort = uint16(sa.(*windows.SockaddrInet6).Port)
-	for i := 0; i < packetsPerRing; i++ {
-		err = bind.v4.InsertReceiveRequest()
-		if err != nil {
-			return nil, 0, err
-		}
-		err = bind.v6.InsertReceiveRequest()
-		if err != nil {
+	for _, af := range []*afWinRingBind{&bind.v4, &bind.v6} {
+		if err = af.fillReceiveQueue(); err != nil {
 			return nil, 0, err
 		}
 	}
-	bind.isOpen.Store(1)
-	return []ReceiveFunc{bind.receiveIPv4, bind.receiveIPv6}, selectedPort, err
+	r := &winRingReceiver{bind}
+	bind.receiver = r
+	bind.isOpen.Store(true)
+	return []ReceiveFunc{r.receiveIPv4, r.receiveIPv6}, selectedPort, nil
 }
 
 func (bind *WinRingBind) Close() error {
-	bind.mu.RLock()
-	if bind.isOpen.Load() != 1 {
-		bind.mu.RUnlock()
-		return nil
-	}
-	bind.isOpen.Store(2)
-	windows.PostQueuedCompletionStatus(bind.v4.rx.iocp, 0, 0, nil)
-	windows.PostQueuedCompletionStatus(bind.v4.tx.iocp, 0, 0, nil)
-	windows.PostQueuedCompletionStatus(bind.v6.rx.iocp, 0, 0, nil)
-	windows.PostQueuedCompletionStatus(bind.v6.tx.iocp, 0, 0, nil)
-	bind.mu.RUnlock()
-	bind.mu.Lock()
-	defer bind.mu.Unlock()
-	bind.closeAndZero()
-	return nil
-}
-
-// TODO: When all Binds handle IdealBatchSize, remove this dynamic function and
-// rename the IdealBatchSize constant to BatchSize.
-func (bind *WinRingBind) BatchSize() int {
-	// TODO: implement batching in and out of the ring
-	return 1
-}
-
-func (bind *WinRingBind) SetMark(mark uint32) error {
-	return nil
-}
-
-func (bind *afWinRingBind) InsertReceiveRequest() error {
-	packet := bind.rx.Push()
-	dataBuffer := &winrio.Buffer{
-		Id:     bind.rx.id,
-		Offset: uint32(uintptr(unsafe.Pointer(&packet.data[0])) - bind.rx.packets),
-		Length: uint32(len(packet.data)),
-	}
-	addressBuffer := &winrio.Buffer{
-		Id:     bind.rx.id,
-		Offset: uint32(uintptr(unsafe.Pointer(&packet.addr)) - bind.rx.packets),
-		Length: uint32(unsafe.Sizeof(packet.addr)),
+	bind.lifecycle.Lock()
+	defer bind.lifecycle.Unlock()
+	if bind.isOpen.Swap(false) {
+		for _, ring := range []*ringBuffer{&bind.v4.rx, &bind.v4.tx, &bind.v6.rx, &bind.v6.tx} {
+			windows.PostQueuedCompletionStatus(ring.iocp, 0, 0, nil)
+		}
 	}
 	bind.mu.Lock()
 	defer bind.mu.Unlock()
-	return winrio.ReceiveEx(bind.rq, dataBuffer, 1, nil, addressBuffer, nil, nil, 0, uintptr(unsafe.Pointer(packet)))
+	return bind.closeAndZero()
+}
+
+func (bind *WinRingBind) BatchSize() int { return max(1, bind.options.BatchSize) }
+
+func (bind *WinRingBind) ReceiveBatchQueue() int { return bind.options.ReceiveBatchQueue }
+
+func (bind *WinRingBind) SetMark(mark uint32) error { return nil }
+
+func (bind *afWinRingBind) fillReceiveQueue() error {
+	bind.mu.Lock()
+	defer bind.mu.Unlock()
+	defer bind.rx.updateOccupancy()
+	for bind.rx.slots.available > 0 {
+		id := bind.rx.slots.take()
+		data, address := bind.rx.buffers(id, bytesPerPacket)
+		if err := winrio.ReceiveEx(bind.rq, &data, 1, nil, &address, nil, nil, 0, uintptr(id)); err != nil {
+			bind.rx.slots.release(id)
+			bind.rx.counters.submitErrors.Add(1)
+			return err
+		}
+	}
+	return nil
 }
 
 //go:linkname procyield runtime.procyield
 func procyield(cycles uint32)
 
-func (bind *afWinRingBind) Receive(buf []byte, isOpen *atomic.Uint32) (int, Endpoint, error) {
-	if isOpen.Load() != 1 {
-		return 0, nil, net.ErrClosed
-	}
-	bind.rx.mu.Lock()
-	defer bind.rx.mu.Unlock()
-
-	var err error
-	var count uint32
-	var results [1]winrio.Result
-retry:
-	count = 0
-	for tries := 0; count == 0 && tries < receiveSpins; tries++ {
-		if tries > 0 {
-			if isOpen.Load() != 1 {
-				return 0, nil, net.ErrClosed
-			}
+func (ring *ringBuffer) dequeue(limit, spins int, open *atomic.Bool) ([]winrio.Result, error) {
+	results := ring.results[:limit]
+	for i := 0; i < spins; i++ {
+		if !open.Load() {
+			return nil, net.ErrClosed
+		}
+		if n := winrio.DequeueCompletion(ring.cq, results); n != 0 {
+			return ring.completed(results[:n], limit), nil
+		}
+		if i+1 < spins {
 			procyield(1)
 		}
-		count = winrio.DequeueCompletion(bind.rx.cq, results[:])
 	}
-	if count == 0 {
-		err = winrio.Notify(bind.rx.cq)
-		if err != nil {
-			return 0, nil, err
-		}
-		var bytes uint32
-		var key uintptr
-		var overlapped *windows.Overlapped
-		err = windows.GetQueuedCompletionStatus(bind.rx.iocp, &bytes, &key, &overlapped, windows.INFINITE)
-		if err != nil {
-			return 0, nil, err
-		}
-		if isOpen.Load() != 1 {
-			return 0, nil, net.ErrClosed
-		}
-		count = winrio.DequeueCompletion(bind.rx.cq, results[:])
-		if count == 0 {
-			return 0, nil, io.ErrNoProgress
-		}
+	if err := winrio.Notify(ring.cq); err != nil {
+		return nil, err
 	}
-	bind.rx.Return(1)
-	err = bind.InsertReceiveRequest()
-	if err != nil {
-		return 0, nil, err
+	var bytes uint32
+	var key uintptr
+	var overlapped *windows.Overlapped
+	ring.counters.waits.Add(1)
+	if err := windows.GetQueuedCompletionStatus(ring.iocp, &bytes, &key, &overlapped, windows.INFINITE); err != nil {
+		return nil, err
 	}
-	// We limit the MTU well below the 65k max for practicality, but this means a remote host can still send us
-	// huge packets. Just try again when this happens. The infinite loop this could cause is still limited to
-	// attacker bandwidth, just like the rest of the receive path.
-	if windows.Errno(results[0].Status) == windows.WSAEMSGSIZE {
-		if isOpen.Load() != 1 {
-			return 0, nil, net.ErrClosed
-		}
-		goto retry
+	if !open.Load() {
+		return nil, net.ErrClosed
 	}
-	if results[0].Status != 0 {
-		return 0, nil, windows.Errno(results[0].Status)
+	n := winrio.DequeueCompletion(ring.cq, results)
+	if n == 0 {
+		return nil, io.ErrNoProgress
 	}
-	packet := (*ringPacket)(unsafe.Pointer(uintptr(results[0].RequestContext)))
-	ep := packet.addr
-	n := copy(buf, packet.data[:results[0].BytesTransferred])
-	return n, &ep, nil
+	return ring.completed(results[:n], limit), nil
 }
 
-func (bind *WinRingBind) receiveIPv4(bufs [][]byte, sizes []int, eps []Endpoint) (int, error) {
+// A receiver belongs to one Open, even if the same bind is reopened.
+type winRingReceiver struct{ bind *WinRingBind }
+
+func (r *winRingReceiver) receiveIPv4(bufs [][]byte, sizes []int, eps []Endpoint) (int, error) {
+	return r.receive(&r.bind.v4, bufs, sizes, eps)
+}
+
+func (r *winRingReceiver) receiveIPv6(bufs [][]byte, sizes []int, eps []Endpoint) (int, error) {
+	return r.receive(&r.bind.v6, bufs, sizes, eps)
+}
+
+func (r *winRingReceiver) receive(af *afWinRingBind, bufs [][]byte, sizes []int, eps []Endpoint) (int, error) {
+	bind := r.bind
 	bind.mu.RLock()
 	defer bind.mu.RUnlock()
-	n, ep, err := bind.v4.Receive(bufs[0], &bind.isOpen)
-	sizes[0] = n
-	eps[0] = ep
-	return 1, err
+	if bind.receiver != r || !bind.isOpen.Load() {
+		return 0, net.ErrClosed
+	}
+	limit := min(bind.BatchSize(), len(bufs), len(sizes), len(eps))
+	if limit == 0 {
+		return 0, io.ErrShortBuffer
+	}
+	rx := &af.rx
+	rx.mu.Lock()
+	defer rx.mu.Unlock()
+	if !bind.isOpen.Load() {
+		return 0, net.ErrClosed
+	}
+	if af.receiveErr != nil {
+		err := af.receiveErr
+		af.receiveErr = nil
+		return 0, err
+	}
+	if rx.slots.available > 0 {
+		if err := af.fillReceiveQueue(); err != nil {
+			return 0, err
+		}
+	}
+	for {
+		results, err := rx.dequeue(limit, receiveSpins, &bind.isOpen)
+		if err != nil {
+			if err != net.ErrClosed {
+				rx.counters.dequeueErrors.Add(1)
+			}
+			return 0, err
+		}
+		// Keep addresses independent of the registered slots and each other,
+		// with one allocation for the actual number of completions.
+		addrs := make([]WinRingEndpoint, len(results))
+		n := 0
+		for _, result := range results {
+			id := uint16(result.RequestContext)
+			switch windows.Errno(result.Status) {
+			case 0:
+				packet := &rx.packets[id]
+				addrs[n] = packet.addr
+				sizes[n] = copy(bufs[n], packet.data[:result.BytesTransferred])
+				eps[n] = &addrs[n]
+				n++
+			case windows.WSAEMSGSIZE: // Ignore oversized datagrams.
+				rx.counters.completionErrors.Add(1)
+				rx.counters.oversized.Add(1)
+			default:
+				rx.counters.completionErrors.Add(1)
+				if err == nil {
+					err = windows.Errno(result.Status)
+				}
+			}
+			// Only return the slot after copying both address and payload.
+			rx.slots.release(id)
+		}
+		rx.updateOccupancy()
+		if refillErr := af.fillReceiveQueue(); err == nil {
+			err = refillErr
+		}
+		if n > 0 {
+			// The device discards a whole batch on error.
+			af.receiveErr = err
+			return n, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
 }
 
-func (bind *WinRingBind) receiveIPv6(bufs [][]byte, sizes []int, eps []Endpoint) (int, error) {
-	bind.mu.RLock()
-	defer bind.mu.RUnlock()
-	n, ep, err := bind.v6.Receive(bufs[0], &bind.isOpen)
-	sizes[0] = n
-	eps[0] = ep
-	return 1, err
-}
-
-func (bind *afWinRingBind) Send(buf []byte, nend *WinRingEndpoint, isOpen *atomic.Uint32) error {
-	if isOpen.Load() != 1 {
-		return net.ErrClosed
+func (af *afWinRingBind) send(bufs [][]byte, ep *WinRingEndpoint) error {
+	// The caller holds tx.mu, so the free slots cannot change. Prepare
+	// packets before taking the request queue lock shared with RX refills.
+	for i, buf := range bufs {
+		id := af.tx.slots.peek(i)
+		packet := &af.tx.packets[id]
+		packet.addr = *ep
+		copy(packet.data[:], buf)
 	}
-	if len(buf) > bytesPerPacket {
-		return io.ErrShortBuffer
-	}
-	bind.tx.mu.Lock()
-	defer bind.tx.mu.Unlock()
-	var results [packetsPerRing]winrio.Result
-	count := winrio.DequeueCompletion(bind.tx.cq, results[:])
-	if count == 0 && bind.tx.isFull {
-		err := winrio.Notify(bind.tx.cq)
-		if err != nil {
+	defer af.tx.updateOccupancy()
+	af.mu.Lock()
+	defer af.mu.Unlock()
+	for i, buf := range bufs {
+		id := af.tx.slots.take()
+		data, address := af.tx.buffers(id, len(buf))
+		var flags uint32
+		if i+1 < len(bufs) {
+			flags = winrio.MsgDefer
+		}
+		if err := winrio.SendEx(af.rq, &data, 1, nil, &address, nil, nil, flags, uintptr(id)); err != nil {
+			af.tx.slots.release(id)
+			af.tx.counters.submitErrors.Add(1)
+			if i > 0 {
+				// Commit earlier accepted requests even if the last send failed.
+				if commitErr := winrio.SendEx(af.rq, nil, 0, nil, nil, nil, nil, winrio.MsgCommitOnly, 0); commitErr != nil {
+					af.tx.counters.submitErrors.Add(1)
+					return errors.Join(err, commitErr)
+				}
+			}
 			return err
 		}
-		var bytes uint32
-		var key uintptr
-		var overlapped *windows.Overlapped
-		err = windows.GetQueuedCompletionStatus(bind.tx.iocp, &bytes, &key, &overlapped, windows.INFINITE)
-		if err != nil {
-			return err
-		}
-		if isOpen.Load() != 1 {
-			return net.ErrClosed
-		}
-		count = winrio.DequeueCompletion(bind.tx.cq, results[:])
-		if count == 0 {
-			return io.ErrNoProgress
-		}
 	}
-	if count > 0 {
-		bind.tx.Return(count)
-	}
-	packet := bind.tx.Push()
-	packet.addr = *nend
-	copy(packet.data[:], buf)
-	dataBuffer := &winrio.Buffer{
-		Id:     bind.tx.id,
-		Offset: uint32(uintptr(unsafe.Pointer(&packet.data[0])) - bind.tx.packets),
-		Length: uint32(len(buf)),
-	}
-	addressBuffer := &winrio.Buffer{
-		Id:     bind.tx.id,
-		Offset: uint32(uintptr(unsafe.Pointer(&packet.addr)) - bind.tx.packets),
-		Length: uint32(unsafe.Sizeof(packet.addr)),
-	}
-	bind.mu.Lock()
-	defer bind.mu.Unlock()
-	return winrio.SendEx(bind.rq, dataBuffer, 1, nil, addressBuffer, nil, nil, 0, 0)
+	return nil
 }
 
 func (bind *WinRingBind) Send(bufs [][]byte, endpoint Endpoint) error {
-	nend, ok := endpoint.(*WinRingEndpoint)
-	if !ok {
+	ep, ok := endpoint.(*WinRingEndpoint)
+	if !ok || ep == nil {
+		return ErrWrongEndpointType
+	}
+	var af *afWinRingBind
+	switch ep.family {
+	case windows.AF_INET:
+		af = &bind.v4
+	case windows.AF_INET6:
+		af = &bind.v6
+	default:
 		return ErrWrongEndpointType
 	}
 	bind.mu.RLock()
 	defer bind.mu.RUnlock()
+	if !bind.isOpen.Load() {
+		return net.ErrClosed
+	}
+	if af.blackhole.Load() {
+		return nil
+	}
 	for _, buf := range bufs {
-		switch nend.family {
-		case windows.AF_INET:
-			if bind.v4.blackhole {
-				continue
-			}
-			if err := bind.v4.Send(buf, nend, &bind.isOpen); err != nil {
-				return err
-			}
-		case windows.AF_INET6:
-			if bind.v6.blackhole {
-				continue
-			}
-			if err := bind.v6.Send(buf, nend, &bind.isOpen); err != nil {
-				return err
-			}
+		if len(buf) > bytesPerPacket {
+			af.tx.counters.oversized.Add(1)
+			return io.ErrShortBuffer
 		}
+	}
+	tx := &af.tx
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	for len(bufs) > 0 {
+		if !bind.isOpen.Load() {
+			return net.ErrClosed
+		}
+		if tx.slots.available == 0 {
+			results, err := tx.dequeue(maxRIOBatch, 1, &bind.isOpen)
+			if err != nil {
+				if err != net.ErrClosed {
+					tx.counters.dequeueErrors.Add(1)
+				}
+				return err
+			}
+			for _, result := range results {
+				if result.Status != 0 {
+					tx.counters.completionErrors.Add(1)
+				}
+				tx.slots.release(uint16(result.RequestContext))
+			}
+			tx.updateOccupancy()
+		}
+		// Commit even a partial batch before waiting for more free slots.
+		n := min(len(bufs), bind.BatchSize(), tx.slots.available)
+		if err := af.send(bufs[:n], ep); err != nil {
+			return err
+		}
+		bufs = bufs[n:]
 	}
 	return nil
 }
@@ -557,28 +717,28 @@ func (s *StdNetBind) BindSocketToInterface6(interfaceIndex uint32, blackhole boo
 func (bind *WinRingBind) BindSocketToInterface4(interfaceIndex uint32, blackhole bool) error {
 	bind.mu.RLock()
 	defer bind.mu.RUnlock()
-	if bind.isOpen.Load() != 1 {
+	if !bind.isOpen.Load() {
 		return net.ErrClosed
 	}
 	err := bindSocketToInterface4(bind.v4.sock, interfaceIndex)
 	if err != nil {
 		return err
 	}
-	bind.v4.blackhole = blackhole
+	bind.v4.blackhole.Store(blackhole)
 	return nil
 }
 
 func (bind *WinRingBind) BindSocketToInterface6(interfaceIndex uint32, blackhole bool) error {
 	bind.mu.RLock()
 	defer bind.mu.RUnlock()
-	if bind.isOpen.Load() != 1 {
+	if !bind.isOpen.Load() {
 		return net.ErrClosed
 	}
 	err := bindSocketToInterface6(bind.v6.sock, interfaceIndex)
 	if err != nil {
 		return err
 	}
-	bind.v6.blackhole = blackhole
+	bind.v6.blackhole.Store(blackhole)
 	return nil
 }
 

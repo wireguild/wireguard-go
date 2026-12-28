@@ -9,6 +9,7 @@ package device
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 	_ "unsafe"
 )
@@ -20,9 +21,11 @@ func fastrandn(n uint32) uint32
 // Timer roughly copies the interface of the Linux kernel's struct timer_list.
 type Timer struct {
 	*time.Timer
-	modifyingLock sync.RWMutex
+	// Serialize changes to the runtime timer and publish the resulting state
+	// before unlocking. Packet handlers can read it without taking the lock.
+	modifyingLock sync.Mutex
 	runningLock   sync.Mutex
-	isPending     bool
+	isPending     atomic.Bool
 }
 
 func (peer *Peer) NewTimer(expirationFunction func(*Peer)) *Timer {
@@ -32,11 +35,11 @@ func (peer *Peer) NewTimer(expirationFunction func(*Peer)) *Timer {
 		defer timer.runningLock.Unlock()
 
 		timer.modifyingLock.Lock()
-		if !timer.isPending {
+		if !timer.isPending.Load() {
 			timer.modifyingLock.Unlock()
 			return
 		}
-		timer.isPending = false
+		timer.isPending.Store(false)
 		timer.modifyingLock.Unlock()
 
 		expirationFunction(peer)
@@ -47,15 +50,15 @@ func (peer *Peer) NewTimer(expirationFunction func(*Peer)) *Timer {
 
 func (timer *Timer) Mod(d time.Duration) {
 	timer.modifyingLock.Lock()
-	timer.isPending = true
 	timer.Reset(d)
+	timer.isPending.Store(true)
 	timer.modifyingLock.Unlock()
 }
 
 func (timer *Timer) Del() {
 	timer.modifyingLock.Lock()
-	timer.isPending = false
 	timer.Stop()
+	timer.isPending.Store(false)
 	timer.modifyingLock.Unlock()
 }
 
@@ -67,9 +70,7 @@ func (timer *Timer) DelSync() {
 }
 
 func (timer *Timer) IsPending() bool {
-	timer.modifyingLock.RLock()
-	defer timer.modifyingLock.RUnlock()
-	return timer.isPending
+	return timer.isPending.Load()
 }
 
 func (peer *Peer) timersActive() bool {
@@ -154,14 +155,14 @@ func (peer *Peer) timersDataReceived() {
 
 /* Should be called after any type of authenticated packet is sent -- keepalive, data, or handshake. */
 func (peer *Peer) timersAnyAuthenticatedPacketSent() {
-	if peer.timersActive() {
+	if peer.timersActive() && peer.timers.sendKeepalive.IsPending() {
 		peer.timers.sendKeepalive.Del()
 	}
 }
 
 /* Should be called after any type of authenticated packet is received -- keepalive, data, or handshake. */
 func (peer *Peer) timersAnyAuthenticatedPacketReceived() {
-	if peer.timersActive() {
+	if peer.timersActive() && peer.timers.newHandshake.IsPending() {
 		peer.timers.newHandshake.Del()
 	}
 }
