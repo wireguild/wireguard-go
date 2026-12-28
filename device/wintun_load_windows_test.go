@@ -90,9 +90,9 @@ type loadSchedule struct {
 
 // All eight senders share the process with both tunnel endpoints. Windows
 // UDP writes can complete synchronously for seconds without blocking. Give
-// other runnable goroutines a turn without setting a target packet rate.
-func defaultLoadSchedule(network string, mbps int) loadSchedule {
-	if network == "udp" && mbps == 0 {
+// readers a turn even when the pacer grants hundreds of packets at once.
+func defaultLoadSchedule(network string, _ int) loadSchedule {
+	if network == "udp" {
 		return loadSchedule{txBurst: 8, rxBurst: 8}
 	}
 	return loadSchedule{}

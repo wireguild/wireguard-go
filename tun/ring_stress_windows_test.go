@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,24 +22,40 @@ import (
 )
 
 // Exercise Windows UDP -> WintunReceivePacket without a tunnel peer. Saturating
-// the receive ring can lose datagrams. A DLL read error always fails the case.
+// the receive ring can lose datagrams. Recovery cases require delivery after replacement.
 func TestWintunRingStress(t *testing.T) {
 	t.Run("recovery", testWintunRingRecovery)
+	t.Run("small-packets-recovery", func(t *testing.T) {
+		stressWintunRing(t, nil)
+	})
 	t.Run("saturation-with-restart", func(t *testing.T) {
-		stressWintunRing(t, WintunOptions{MTU: 1420, RestartOnInvalidData: true})
+		stressWintunRing(t, &WintunOptions{MTU: 1420, RestartOnInvalidData: true})
 	})
 	for _, capacity := range []uint32{wintun.RingCapacityMin, 8 << 20} {
 		for _, batch := range []int{1, 64} {
 			t.Run(fmt.Sprintf("ring=%d/batch=%d", capacity, batch), func(t *testing.T) {
-				stressWintunRing(t, WintunOptions{MTU: 1420, RingCapacity: capacity, BatchSize: batch})
+				stressWintunRing(t, &WintunOptions{MTU: 1420, RingCapacity: capacity, BatchSize: batch})
 			})
 		}
 	}
 }
 
-func openRingAdapter(t *testing.T, opts WintunOptions) (*NativeTun, func()) {
-	name := fmt.Sprintf("WGRing%d", os.Getpid())
-	nic, err := CreateTUNWithOptions(name, opts)
+var ringAdapterID atomic.Uint32
+
+// A nil options pointer exercises the public CreateTUN defaults.
+func openRingAdapter(t *testing.T, opts *WintunOptions) (*NativeTun, func()) {
+	name := fmt.Sprintf("WGRing%d-%d", os.Getpid(), ringAdapterID.Add(1))
+	var nic *NativeTun
+	var err error
+	if opts == nil {
+		var dev Device
+		dev, err = CreateTUN(name, 1420)
+		if err == nil {
+			nic = dev.(*NativeTun)
+		}
+	} else {
+		nic, err = CreateTUNWithOptions(name, *opts)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,6 +86,9 @@ func configureRingAdapter(t *testing.T, nic *NativeTun) {
 	const setup = `
 $ErrorActionPreference = 'Stop'
 $alias = $env:WIREGUILD_TEST_ADAPTER
+while (!(Get-NetIPInterface -InterfaceAlias $alias -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+    Start-Sleep -Milliseconds 100
+}
 New-NetIPAddress -InterfaceAlias $alias -IPAddress 192.0.2.5 -PrefixLength 30 -PolicyStore ActiveStore | Out-Null
 while ((Get-NetIPAddress -InterfaceAlias $alias -IPAddress 192.0.2.5).AddressState -ne 'Preferred') {
     Start-Sleep -Milliseconds 100
@@ -96,10 +116,18 @@ func isRingUDP(p []byte, src, dst *net.UDPAddr) bool {
 
 type ringFaultOnce struct {
 	wintunSession
-	injected bool
+	injected  bool
+	remaining int
 }
 
 func (s *ringFaultOnce) ReceivePacket() ([]byte, error) {
+	if s.remaining > 0 {
+		p, err := s.wintunSession.ReceivePacket()
+		if err == nil {
+			s.remaining--
+		}
+		return p, err
+	}
 	if !s.injected {
 		s.injected = true
 		return nil, windows.ERROR_INVALID_DATA
@@ -108,7 +136,7 @@ func (s *ringFaultOnce) ReceivePacket() ([]byte, error) {
 }
 
 func testWintunRingRecovery(t *testing.T) {
-	nic, _ := openRingAdapter(t, WintunOptions{MTU: 1420, RestartOnInvalidData: true})
+	nic, _ := openRingAdapter(t, &WintunOptions{MTU: 1420, RestartOnInvalidData: true})
 	configureRingAdapter(t, nic)
 	luid := nic.LUID()
 	old := &ringFaultOnce{wintunSession: nic.session}
@@ -177,10 +205,16 @@ probe:
 	t.Logf("received UDP probe after replacement: LUID=%d stats=%+v", luid, stats)
 }
 
-func stressWintunRing(t *testing.T, opts WintunOptions) {
+func stressWintunRing(t *testing.T, opts *WintunOptions) {
+	inject := opts == nil
 	nic, closeAdapter := openRingAdapter(t, opts)
 	configureRingAdapter(t, nic)
 	src, dst := ringEndpoints()
+	var fault *ringFaultOnce
+	if inject {
+		fault = &ringFaultOnce{wintunSession: nic.session, remaining: 4096}
+		nic.session = fault
+	}
 	var writers [4]*net.UDPConn
 	for i := range writers {
 		c, err := net.DialUDP("udp4", src, dst)
@@ -209,7 +243,7 @@ func stressWintunRing(t *testing.T, opts WintunOptions) {
 		}
 		for {
 			n, err := nic.Read(bufs, sizes, 0)
-			restarted := opts.RestartOnInvalidData && nic.Stats().SessionRestarts > 0
+			restarted := (inject || opts.RestartOnInvalidData) && nic.Stats().SessionRestarts > 0
 			if n > 0 {
 				r.batches++
 				if n == len(bufs) {
@@ -254,7 +288,7 @@ func stressWintunRing(t *testing.T, opts WintunOptions) {
 			var payload [1300]byte
 			for time.Now().Before(stop) {
 				size := len(payload)
-				if w.sent%2 == 0 {
+				if inject || w.sent%2 == 0 {
 					size = 64
 				}
 				n, err := c.Write(payload[:size])
@@ -286,6 +320,12 @@ func stressWintunRing(t *testing.T, opts WintunOptions) {
 		}
 		if r.packets == 0 || r.packets > sent {
 			t.Fatalf("unexpected UDP count %d for %d writes", r.packets, sent)
+		}
+		if !inject && nic.Stats().InvalidReads != 0 {
+			t.Errorf("unexpected native receive error: %+v", nic.Stats())
+		}
+		if inject && (!fault.injected || nic.Stats().InvalidReads != 1 || nic.Stats().SessionRestarts != 1) {
+			t.Fatalf("injected=%t stats=%+v", fault.injected, nic.Stats())
 		}
 		if nic.Stats().SessionRestarts > 0 && r.afterRestart == 0 {
 			t.Fatal("no UDP traffic after session restart")

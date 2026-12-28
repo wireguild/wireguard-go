@@ -37,7 +37,7 @@ func TestWintunLoadSchedule(t *testing.T) {
 		mbps    int
 		want    uint64
 	}{
-		{"udp", 0, 8}, {"udp", 100, 0}, {"tcp", 0, 0},
+		{"udp", 0, 8}, {"udp", 100, 8}, {"udp", 1000, 8}, {"tcp", 0, 0},
 	} {
 		s := defaultLoadSchedule(tc.network, tc.mbps)
 		if s.txBurst != tc.want || s.rxBurst != tc.want || s.wait != nil {
@@ -51,9 +51,12 @@ func TestWintunLoadSchedule(t *testing.T) {
 func BenchmarkWintunIngress(b *testing.B) {
 	const size, port = 1300, 32101
 	for _, pps := range []int{150000, 200000} {
-		for _, tc := range []struct{ ring, batch, receive int }{{8, 1, 0}, {8, 1, 4 << 20}, {64, 1, 0}, {8, 16, 0}} {
+		for i, tc := range []struct{ ring, batch, receive int }{
+			{8, 1, 0}, {8, 1, 1 << 20}, {8, 1, 2 << 20}, {8, 1, 4 << 20},
+			{64, 1, 0}, {8, 16, 0}, {64, 1, 4 << 20},
+		} {
 			b.Run(fmt.Sprintf("pps=%d/ringMiB=%d/batch=%d/receive=%d", pps, tc.ring, tc.batch, tc.receive), func(b *testing.B) {
-				nic, err := tun.CreateTUNWithOptions(fmt.Sprintf("WGIngress%d", os.Getpid()), tun.WintunOptions{
+				nic, err := tun.CreateTUNWithOptions(fmt.Sprintf("WGIngress%d-%d-%d", os.Getpid(), pps, i), tun.WintunOptions{
 					MTU: 1420, RingCapacity: uint32(tc.ring) << 20, BatchSize: tc.batch,
 				})
 				checkWindows(b, err)

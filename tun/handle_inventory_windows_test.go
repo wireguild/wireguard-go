@@ -14,6 +14,7 @@ import (
 
 var (
 	getProcessHandleCount = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetProcessHandleCount")
+	getThreadID           = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetThreadId")
 	ntQueryObject         = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtQueryObject")
 )
 
@@ -76,6 +77,23 @@ func handleInventory(t *testing.T) map[string]int {
 				name = fmt.Sprintf("type#%d", index)
 			}
 			inventory[name] += n
+		}
+		// Multiple handles may refer to a single OS thread. Preserve the
+		// total, including handles that disappeared during enumeration.
+		seen := make(map[uintptr]bool)
+		for _, e := range entries {
+			if types[e.typeIndex] != "Thread" {
+				continue
+			}
+			id, _, _ := getThreadID.Call(uintptr(e.handle))
+			if id == 0 {
+				continue
+			}
+			if seen[id] {
+				inventory["Thread"]--
+				inventory["Thread/extra"]++
+			}
+			seen[id] = true
 		}
 		return inventory
 	}

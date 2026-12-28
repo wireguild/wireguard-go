@@ -2,7 +2,10 @@
 
 package tun
 
-import "testing"
+import (
+	"maps"
+	"testing"
+)
 
 // Find the first five cycles after warmup with stable Go thread count and
 // at most one handle of jitter. A steadily leaking session fails calibration.
@@ -36,5 +39,34 @@ func TestWintunHandleBaseline(t *testing.T) {
 	}
 	if _, _, ok := handleBaseline(counts, threads); ok {
 		t.Fatal("continuous growth was accepted")
+	}
+}
+
+func inventoryTotal(snapshot map[string]int) int {
+	var total int
+	for _, count := range snapshot {
+		total += count
+	}
+	return total
+}
+
+func inventoryDelta(before, after map[string]int) map[string]int {
+	delta := make(map[string]int)
+	maps.Copy(delta, after)
+	for name, count := range before {
+		delta[name] -= count
+		if delta[name] == 0 {
+			delete(delta, name)
+		}
+	}
+	return delta
+}
+
+func TestWintunInventoryDelta(t *testing.T) {
+	before := map[string]int{"File": 4, "Event": 5, "Thread": 2}
+	after := map[string]int{"Event": 6, "Thread": 2, "Key": 3}
+	delta := inventoryDelta(before, after)
+	if inventoryTotal(before) != 11 || inventoryTotal(after) != 11 || len(delta) != 3 || delta["File"] != -4 || delta["Event"] != 1 || delta["Key"] != 3 {
+		t.Fatalf("unexpected inventory comparison %v -> %v: %v", before, after, delta)
 	}
 }

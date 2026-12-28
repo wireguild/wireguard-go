@@ -57,7 +57,7 @@ jobs:
         run: |
           go test -c -tags=wintun_integration -o . ./tun ./device
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./tun.test.exe '-test.run' '^TestWintun' '-test.skip' '^TestWintun(ReopenAndShutdown|HandleControls|RingStress)$' '-test.v' '-test.timeout=3m'
+          ./tun.test.exe '-test.run' '^TestWintun' '-test.skip' '^TestWintun(ReopenAndShutdown|ReaderControl|HandleControls|RingStress)$' '-test.v' '-test.timeout=3m'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if ($env:WINTUN_SUITE -eq 'ring') { exit 0 }
           ./device.test.exe '-test.run' '^TestWintun' '-test.skip' '^TestWintunTransportBuffers$' '-test.v' '-test.timeout=3m'
@@ -102,11 +102,19 @@ jobs:
         env:
           WINTUN_CPU_DIR: measurements/duplex-cpu
         run: |
-          New-Item -ItemType Directory -Force $env:WINTUN_CPU_DIR | Out-Null
-          ./device.test.exe '-test.run=^$' '-test.bench=^BenchmarkWintunDuplexRates$/^dualRIO$/mbps=0$' '-test.benchtime=10s' '-test.timeout=3m' | Tee-Object measurements/duplex-cpu/load.txt
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $profiles = @(Get-ChildItem $env:WINTUN_CPU_DIR -Filter '*.pprof')
-          if ($profiles.Count -ne 2) { throw 'Expected one UDP profile for each payload size' }
+          $root = $env:WINTUN_CPU_DIR
+          foreach ($mode in 'dualRIO','adaptive','piggyback') {
+            $env:WINTUN_CPU_DIR = Join-Path $root $mode
+            New-Item -ItemType Directory -Force $env:WINTUN_CPU_DIR | Out-Null
+            $pattern = '-test.bench=^BenchmarkWintunDuplexRates$/^' + $mode + '$/mbps=0$'
+            ./device.test.exe '-test.run=^$' $pattern '-test.benchtime=10s' '-test.timeout=3m' | Tee-Object "$env:WINTUN_CPU_DIR/load.txt"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            foreach ($size in 64,1300) {
+              $files = @(Get-ChildItem $env:WINTUN_CPU_DIR -Filter "udp-$size-0-*.pprof")
+              if ($files.Count -ne 1 -or $files[0].Length -eq 0) { throw "Missing or duplicate CPU profile for $mode, $size bytes" }
+            }
+          }
+          $profiles = Get-ChildItem $root -Recurse -Filter '*.pprof'
           foreach ($profile in $profiles) {
             go tool pprof -top -nodecount=50 ./device.test.exe $profile.FullName | Tee-Object "$($profile.FullName).top"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -124,7 +132,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force measurements | Out-Null
           $failed = 0
-          foreach ($case in 'ReopenAndShutdown','HandleControls/Adapter','HandleControls/Session','HandleControls/MTU') {
+          foreach ($case in 'ReopenAndShutdown','ReaderControl','HandleControls/Adapter','HandleControls/Session','HandleControls/MTU') {
             $pattern = '^TestWintun' + $case.Replace('/', '$/^') + '$'
             $path = 'measurements/' + $case.Replace('/', '-') + '.txt'
             ./tun.test.exe '-test.run' $pattern '-test.v' '-test.timeout=5m' | Tee-Object $path

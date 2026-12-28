@@ -385,3 +385,32 @@ func TestWintunReplaceSession(t *testing.T) {
 		})
 	}
 }
+
+func TestWintunSessionRegistration(t *testing.T) {
+	busy := windows.ERROR_ALREADY_INITIALIZED
+	for _, tc := range []struct {
+		name    string
+		results []error
+		want    error
+	}{
+		{"ready", []error{nil}, nil},
+		{"recover", []error{busy, busy, nil}, nil},
+		{"occupied", []error{busy, busy, busy, busy}, busy},
+		{"denied", []error{windows.ERROR_ACCESS_DENIED}, windows.ERROR_ACCESS_DENIED},
+		{"changed", []error{busy, windows.ERROR_INVALID_HANDLE}, windows.ERROR_INVALID_HANDLE},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			_, err := startWintunSession(func(capacity uint32) (wintun.Session, error) {
+				if calls >= len(tc.results) || capacity != wintun.RingCapacityMin {
+					t.Fatalf("unexpected call %d, capacity %d", calls+1, capacity)
+				}
+				calls++
+				return wintun.Session{}, tc.results[calls-1]
+			}, wintun.RingCapacityMin)
+			if err != tc.want || calls != len(tc.results) {
+				t.Fatalf("calls=%d err=%v", calls, err)
+			}
+		})
+	}
+}

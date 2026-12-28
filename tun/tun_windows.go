@@ -86,12 +86,13 @@ func CreateTUN(ifname string, mtu int) (Device, error) {
 }
 
 // CreateTUNWithRequestedGUID creates a new adapter with a requested GUID.
-// As in CreateTUN, nonpositive MTUs select a fixed MTU of 1420.
+// As in CreateTUN, nonpositive MTUs select a fixed MTU of 1420. Both constructors
+// replace the session once on ERROR_INVALID_DATA, discarding queued packets.
 func CreateTUNWithRequestedGUID(ifname string, requestedGUID *windows.GUID, mtu int) (Device, error) {
 	if mtu <= 0 {
 		mtu = defaultWintunMTU
 	}
-	tun, err := CreateTUNWithOptions(ifname, WintunOptions{RequestedGUID: requestedGUID, MTU: mtu})
+	tun, err := CreateTUNWithOptions(ifname, WintunOptions{RequestedGUID: requestedGUID, MTU: mtu, RestartOnInvalidData: true})
 	if err != nil {
 		return nil, err
 	}
@@ -153,6 +154,20 @@ func OpenTUN(ifname string, opts WintunOptions) (*NativeTun, error) {
 	return startWintun(ifname, opts, true)
 }
 
+// Rapidly registering rings after End can still return ERROR_ALREADY_INITIALIZED.
+// Bound the retry delay so a genuinely busy adapter still fails promptly.
+func startWintunSession(start func(uint32) (wintun.Session, error), capacity uint32) (wintun.Session, error) {
+	session, err := start(capacity)
+	for _, delay := range [...]time.Duration{time.Millisecond, 4 * time.Millisecond, 16 * time.Millisecond} {
+		if !errors.Is(err, windows.ERROR_ALREADY_INITIALIZED) {
+			break
+		}
+		time.Sleep(delay)
+		session, err = start(capacity)
+	}
+	return session, err
+}
+
 func startWintun(ifname string, opts WintunOptions, openExisting bool) (*NativeTun, error) {
 	if err := opts.normalize(); err != nil {
 		return nil, err
@@ -172,7 +187,7 @@ func startWintun(ifname string, opts WintunOptions, openExisting bool) (*NativeT
 	}
 
 	start := func() (wintunSession, windows.Handle, error) {
-		session, err := wt.StartSession(opts.RingCapacity)
+		session, err := startWintunSession(wt.StartSession, opts.RingCapacity)
 		if err != nil {
 			return nil, 0, fmt.Errorf("start Wintun session: %w", err)
 		}

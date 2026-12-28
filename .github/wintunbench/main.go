@@ -182,7 +182,7 @@ func (r *runner) compare(title string, rounds []round) {
 				continue
 			}
 			var parts []string
-			keys := []string{"offered-Mbit/s", "offered-pps", "delivered-pps", "Mbit/s", "process-CPU-%", "CPU-us/echo", "p99-us", "loss-%", "late", "ring-drops", "gvisor-drops", "wintun-drops", "wintun-empty", "wintun-invalid", "rio-rx-failed", "rio-tx-failed"}
+			keys := []string{"offered-Mbit/s", "offered-pps", "delivered-pps", "Mbit/s", "process-CPU-%", "CPU-us/echo", "p99-us", "loss-%", "late", "ring-drops", "gvisor-drops", "wintun-drops", "wintun-empty", "wintun-invalid", "wintun-restarts", "rio-rx-failed", "rio-tx-failed"}
 			keys = append(keys, "cpu-ns/packet", "tx-loss-%", "rx-loss-%")
 			keys = append(keys, "tx-bind-gap-%", "rx-bind-gap-%", "remote-rx-failed", "remote-tx-failed")
 			if strings.HasPrefix(name, "BenchmarkWintunTransport/") {
@@ -342,14 +342,14 @@ func main() {
 	switch os.Getenv("WINTUN_SUITE") {
 	case "transport":
 		r.suite("Duplex UDP with four streams per direction", "duplex", "^BenchmarkWintunDuplexRates$/^(default|combined|dualRIO|adaptive|slow|slow-adaptive|piggyback|slow-piggyback|deepSocket)$", [][]string{{"branch"}}, 3, 54)
-		r.suite("Windows UDP to Wintun, external sender", "ingress", "^BenchmarkWintunIngress$", [][]string{{"branch"}, {"branch"}}, 0, 8)
+		r.suite("Windows UDP to Wintun, external sender", "ingress", "^BenchmarkWintunIngress$", [][]string{{"branch"}, {"branch"}}, 0, 14)
 		r.suite("UDP socket buffers and bind types", "transport", "^BenchmarkWintunTransport$", [][]string{{"branch"}, {"branch"}}, 3, 20)
 	case "controlled":
 		r.suite("Separate Windows sender, one-way latency", "pps", "^BenchmarkWintunPPS$", order, 0, 14)
 		r.suite("Paced duplex UDP", "paced", "^BenchmarkWintunUDP$", order, 3, 24)
 		r.suite("Queue and batch controls", "queues", "^BenchmarkWintunQueues$", [][]string{{"branch"}, {"branch"}}, 3, 18)
 	case "stress":
-		fmt.Fprint(r.summary, "Unpaced UDP senders yield every eight datagrams on both builds. Interface counters include background traffic. Scheduler delay is a process-wide sampled lower bound.\n\n")
+		fmt.Fprint(r.summary, "UDP senders yield every eight datagrams on both builds. Interface counters include background traffic. Scheduler delay is a process-wide sampled lower bound.\n\n")
 		fmt.Fprint(r.summary, "Stage counts follow sent → TUN read → bind send → bind receive → TUN write → delivered. Counts include the drain.\n\n")
 		r.suite("UDP path diagnostics", "stages", "^BenchmarkWintunStages$", order[:1], 3, 6)
 		r.suite("Unpaced UDP and TCP", "load", "^BenchmarkWintunLoad$", slices.Repeat(order, 2), 3, 18)

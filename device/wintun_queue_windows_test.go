@@ -41,6 +41,10 @@ func observeWindowsLoad(b *testing.B, p wintunPair) func() {
 	remote := observeSocket(p.remote.Bind(), "remote", report)
 	return func() {
 		after := nic.Stats()
+		// Fail before reporting so a recovered fault also logs its counters.
+		if after.InvalidReads > before.InvalidReads {
+			b.Error("native Wintun receive failure")
+		}
 		report(float64(after.EmptyReads-before.EmptyReads), "wintun-empty")
 		report(float64(after.InvalidReads-before.InvalidReads), "wintun-invalid")
 		report(float64(after.SessionRestarts-before.SessionRestarts), "wintun-restarts")
@@ -48,9 +52,6 @@ func observeWindowsLoad(b *testing.B, p wintunPair) func() {
 		q := p.stack.OutboundQueueStats()
 		report(float64(q.Dropped-queue.Dropped), "gvisor-drops")
 		report(float64(q.Queued), "gvisor-queued")
-		if after.InvalidReads > before.InvalidReads {
-			b.Error("native Wintun receive failure")
-		}
 		local()
 		remote()
 	}
