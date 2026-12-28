@@ -64,7 +64,9 @@ func BenchmarkWintunIngress(b *testing.B) {
 				actual, err := p.stack.ConfigureReceiveBuffer(tc.receive)
 				checkWindows(b, err)
 				b.ReportMetric(float64(actual), "gvisor-rcvbuf")
-				tx.Store(newStagePath(size, port, 1, true))
+				path := newStagePath(size, port, 1, true)
+				path.processSender = true
+				tx.Store(path)
 				defer func() { tx.Swap(nil).report(b, "tx") }()
 				measureWintunPPS(b, p, nic, port, size, pps)
 			})
@@ -89,7 +91,9 @@ func BenchmarkWintunQueuesUDP(b *testing.B) {
 						actual, err := p.stack.ConfigureReceiveBuffer(receive)
 						checkWindows(b, err)
 						b.ReportMetric(float64(actual), "gvisor-rcvbuf")
-						tx.Store(newStagePath(size, port, 1, true))
+						path := newStagePath(size, port, 1, true)
+						path.processSender = true
+						tx.Store(path)
 						defer func() { tx.Swap(nil).report(b, "tx") }()
 						start := processTime(b)
 						measureWintunPPS(b, p, nic, port, size, pps)

@@ -94,6 +94,28 @@ func TestWintunIngressSummary(t *testing.T) {
 	}
 }
 
+func TestIngressGap(t *testing.T) {
+	const prefix = "BenchmarkWintunStages/mbps=0/bytes=1300"
+	for _, sample := range []struct {
+		line string
+		want float64
+		ok   bool
+	}{
+		{"80 tx-sent 76 tx-tun-read 6 tx-if-discards", 5, true},
+		{"80 tx-sent 80 tx-tun-read", 0, true},
+		{"80 tx-sent", 0, false},
+		{"0 tx-sent 0 tx-tun-read", 0, false},
+	} {
+		rows, err := parse(prefix + "-4 60 50000000 ns/op " + sample.line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v, ok := rows[prefix][0]["tx-ingress-gap-%"]; v != sample.want || ok != sample.ok {
+			t.Errorf("%s: gap %v, present %v", sample.line, v, ok)
+		}
+	}
+}
+
 func TestDuplexDirectionLoss(t *testing.T) {
 	const prefix = "BenchmarkWintunDuplexRates/dualRIO/bytes=64-mbps=100"
 	const line = prefix + "-4 60 50000000 ns/op 1234 cpu-ns/packet 100 tx-sent 99 tx-delivered 100 tx-bind-send 99 tx-bind-recv 48 rx-bind-send 48 rx-bind-recv 50 rx-sent 45 rx-delivered"
@@ -147,7 +169,7 @@ func TestDuplexLatencySummary(t *testing.T) {
 
 func TestDuplexQueueIncludesControlTraffic(t *testing.T) {
 	const name = "BenchmarkWintunDuplexRates/adaptive/bytes=64-mbps=0"
-	m := metrics{"rx-admitted": 103, "rx-queued": 2}
+	m := metrics{"rx-admitted": 103, "rx-queued": 2, "tx-tun-read-p99-us": 87, "tx-tun-read-samples": 12}
 	for _, dir := range []string{"tx", "rx"} {
 		for _, stage := range []string{"sent", "tun-read", "bind-send", "bind-recv", "tun-write", "delivered"} {
 			m[dir+"-"+stage] = 100
@@ -158,6 +180,9 @@ func TestDuplexQueueIncludesControlTraffic(t *testing.T) {
 	r.compare("duplex", []round{{"branch": {name: {m}}}})
 	if len(r.failures) != 0 || !strings.Contains(out.String(), "103 packets including control traffic, 2 still queued") {
 		t.Fatal(out.String(), r.failures)
+	}
+	if !strings.Contains(out.String(), "87 tx-tun-read-p99-us") || !strings.Contains(out.String(), "12 tx-tun-read-samples") {
+		t.Fatal(out.String())
 	}
 }
 

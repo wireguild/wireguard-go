@@ -28,6 +28,7 @@ func BenchmarkWintunDuplexRates(b *testing.B) {
 		rioBatch, socket, rxDepth int
 	}{
 		{"default", 1, 0, 1024, false, false, 0, 0, 0},
+		{"windows8", 1, 0, 1024, false, false, 8, 0, 0},
 		{"buffers", 1, 2 << 20, 1024, false, false, 0, 0, 0},
 		{"batch", 8, 0, 1024, false, false, 0, 0, 0},
 		{"combined", 8, 2 << 20, 1024, false, false, 0, 0, 0},
@@ -62,7 +63,12 @@ func BenchmarkWintunDuplexRates(b *testing.B) {
 				b.Fatal("RIO unavailable")
 			}
 			// Windows can still be removing the previous profile's alias.
-			nic, err := tun.CreateTUNWithOptions(fmt.Sprintf("WGDuplex%d-%d", os.Getpid(), index), tun.WintunOptions{MTU: 1420, BatchSize: profile.batch})
+			// Isolate local batching without changing the remote gVisor link.
+			tunBatch := profile.batch
+			if profile.name == "windows8" {
+				tunBatch = batch
+			}
+			nic, err := tun.CreateTUNWithOptions(fmt.Sprintf("WGDuplex%d-%d", os.Getpid(), index), tun.WintunOptions{MTU: 1420, BatchSize: tunBatch})
 			checkWindows(b, err)
 			p := newWintunStackPair(b, stageTun{nic, &tx, &rx}, stageBind{local, local.(conn.BindSocketToInterface), &tx, &rx},
 				func(dev tun.Device, bind conn.Bind) (tun.Device, conn.Bind) {

@@ -50,6 +50,9 @@ func parse(output string) (results, error) {
 		if m["echoes/s"] > 0 {
 			m["CPU-us/echo"] = 10000 * m["process-CPU-%"] / m["echoes/s"]
 		}
+		if read, ok := m["tx-tun-read"]; ok && m["tx-sent"] > 0 {
+			m["tx-ingress-gap-%"] = 100 * (m["tx-sent"] - read) / m["tx-sent"]
+		}
 		if strings.HasPrefix(match[1], "BenchmarkWintunDuplexRates/") {
 			for _, dir := range []string{"tx", "rx"} {
 				sent := m[dir+"-sent"]
@@ -200,7 +203,10 @@ func (r *runner) compare(title string, rounds []round) {
 			var parts []string
 			keys := []string{"offered-Mbit/s", "offered-pps", "delivered-pps", "Mbit/s", "process-CPU-%", "CPU-us/echo", "p99-us", "loss-%", "late", "ring-drops", "gvisor-drops", "wintun-drops", "wintun-empty", "wintun-invalid", "wintun-restarts", "rio-rx-failed", "rio-tx-failed"}
 			keys = append(keys, "cpu-ns/packet", "udp-p50-us", "udp-p99-us", "tx-udp-p99-us", "rx-udp-p99-us", "udp-drained-p99-us", "udp-samples", "tx-loss-%", "rx-loss-%")
-			keys = append(keys, "tx-bind-gap-%", "rx-bind-gap-%", "remote-rx-failed", "remote-tx-failed")
+			keys = append(keys, "tx-ingress-gap-%", "tx-bind-gap-%", "rx-bind-gap-%", "remote-rx-failed", "remote-tx-failed")
+			for _, stage := range []string{"tx-tun-read", "tx-tun-write", "rx-tun-read", "rx-tun-write"} {
+				keys = append(keys, stage+"-p99-us", stage+"-samples")
+			}
 			if strings.HasPrefix(name, "BenchmarkWintunTransport/") {
 				keys = append(keys, "local-rcvbuf", "local-sndbuf", "remote-rcvbuf", "remote-sndbuf", "tx-bind-send", "tx-bind-recv", "rx-bind-send", "rx-bind-recv")
 			}
@@ -357,7 +363,7 @@ func main() {
 	order := [][]string{{"master", "branch"}, {"branch", "master"}}
 	switch os.Getenv("WINTUN_SUITE") {
 	case "transport":
-		r.suite("Duplex UDP with four streams per direction", "duplex", "^BenchmarkWintunDuplexRates$/^(default|combined|dualRIO|rxBurst|pipelined|pipelined-burst|pipelined-piggyback|adaptive|slow|slow-adaptive|piggyback|slow-piggyback|deepSocket)$", [][]string{{"branch"}}, 3, 82)
+		r.suite("Duplex UDP with four streams per direction", "duplex", "^BenchmarkWintunDuplexRates$/^(default|windows8|combined|dualRIO|rxBurst|pipelined|pipelined-burst|pipelined-piggyback|adaptive|slow|slow-adaptive|piggyback|slow-piggyback|deepSocket)$", [][]string{{"branch"}}, 3, 90)
 		r.suite("Windows UDP to Wintun, external sender", "ingress", "^BenchmarkWintunIngress$", [][]string{{"branch"}, {"branch"}}, 0, 14)
 		r.suite("UDP socket buffers and bind types", "transport", "^BenchmarkWintunTransport$", [][]string{{"branch"}, {"branch"}}, 3, 20)
 	case "controlled":

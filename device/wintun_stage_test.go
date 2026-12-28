@@ -7,6 +7,8 @@ package device
 import (
 	"encoding/binary"
 	"runtime/metrics"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -40,12 +42,65 @@ type stageCounter struct {
 }
 
 type stagePath struct {
-	piggyback                             bool
+	piggyback, processSender              bool
 	tunRead, bindSend, bindRecv, tunWrite stageCounter
 	innerSize, outerSize                  int
 	firstPort, endPort                    uint16
 	portOffset                            int
 	firstRead, firstWrite                 []atomic.Pointer[stageArrival]
+	readDelay, writeDelay                 stageDelays
+}
+
+// Sample the same payloads as loadFlow.send. A worker can still hold the
+// previous path when reporting starts after the drain.
+type stageDelays struct {
+	mu sync.Mutex
+	ns []int64
+}
+
+func (d *stageDelays) observe(packet []byte, processSender bool) {
+	const payload = 28 // IPv4 without options + UDP
+	if len(packet) < payload+16 {
+		return
+	}
+	id := binary.LittleEndian.Uint64(packet[payload:])
+	if id%64 != 0 {
+		return
+	}
+	// The separate sender timestamps every packet immediately after the ID.
+	// The in-process generator inserts the complemented ID first.
+	offset := payload + 8
+	if !processSender {
+		if id == 0 || len(packet) < payload+24 || binary.LittleEndian.Uint64(packet[offset:]) != ^id {
+			return
+		}
+		offset += 8
+	}
+	start := int64(binary.LittleEndian.Uint64(packet[offset:]))
+	if start <= 0 {
+		return
+	}
+	d.record(udpTimestamp() - start)
+}
+
+func (d *stageDelays) record(ns int64) {
+	if ns < 0 {
+		return
+	}
+	d.mu.Lock()
+	d.ns = append(d.ns, ns)
+	d.mu.Unlock()
+}
+
+func (d *stageDelays) report(prefix string, report func(float64, string)) {
+	d.mu.Lock()
+	values := slices.Clone(d.ns)
+	d.mu.Unlock()
+	if n := len(values); n > 0 {
+		slices.Sort(values)
+		report(float64(values[(n-1)*99/100])/1000, prefix+"-p99-us")
+		report(float64(n), prefix+"-samples")
+	}
 }
 
 type stageArrival struct {
@@ -78,6 +133,8 @@ func (p *stagePath) markFirst(records []atomic.Pointer[stageArrival], packet []b
 }
 
 func (p *stagePath) report(b *testing.B, prefix string) {
+	p.readDelay.report(prefix+"-tun-read", b.ReportMetric)
+	p.writeDelay.report(prefix+"-tun-write", b.ReportMetric)
 	read, send, recv, write := p.tunRead.Load(), p.bindSend.Load(), p.bindRecv.Load(), p.tunWrite.Load()
 	b.ReportMetric(float64(read), prefix+"-tun-read")
 	b.ReportMetric(float64(send), prefix+"-bind-send")
@@ -125,6 +182,7 @@ func (t stageTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 			if p.inner(bufs[i][offset : offset+sizes[i]]) {
 				count++
 				p.markFirst(p.firstRead, bufs[i][offset:offset+sizes[i]])
+				p.readDelay.observe(bufs[i][offset:offset+sizes[i]], p.processSender)
 			}
 		}
 		p.tunRead.Add(count)
@@ -140,6 +198,7 @@ func (t stageTun) Write(bufs [][]byte, offset int) (int, error) {
 			if p.inner(buf[offset:]) {
 				count++
 				p.markFirst(p.firstWrite, buf[offset:])
+				p.writeDelay.observe(buf[offset:], p.processSender)
 			}
 		}
 	}
@@ -154,6 +213,48 @@ func (t stageTun) Write(bufs [][]byte, offset int) (int, error) {
 		p.tunWrite.Add(count)
 	}
 	return n, err
+}
+
+func TestWintunStageDelays(t *testing.T) {
+	var d stageDelays
+	var packet [52]byte
+	put := func(id uint64, start int64) {
+		binary.LittleEndian.PutUint64(packet[28:], id)
+		binary.LittleEndian.PutUint64(packet[36:], ^id)
+		binary.LittleEndian.PutUint64(packet[44:], uint64(start))
+	}
+	now := udpTimestamp()
+	put(64, now-1_000_000)
+	d.observe(packet[:51], false)
+	packet[36] ^= 1
+	d.observe(packet[:], false)
+	put(63, now)
+	d.observe(packet[:], false)
+	put(64, 0)
+	d.observe(packet[:], false)
+	d.record(-1)
+	if len(d.ns) != 0 {
+		t.Fatal("invalid samples accepted", d.ns)
+	}
+	put(128, now-1_000_000)
+	d.observe(packet[:], false)
+	if len(d.ns) != 1 || d.ns[0] < 1_000_000 {
+		t.Fatal("missing or short delay", d.ns)
+	}
+	for i := 99; i > 0; i-- {
+		d.record(int64(i) * 1000)
+	}
+	got := map[string]float64{}
+	d.report("tx-tun-read", func(v float64, name string) { got[name] = v })
+	if got["tx-tun-read-samples"] != 100 || got["tx-tun-read-p99-us"] != 99 {
+		t.Fatal(got)
+	}
+	clear(packet[:])
+	binary.LittleEndian.PutUint64(packet[36:], uint64(now-1_000_000))
+	d.observe(packet[:44], true)
+	if len(d.ns) != 101 || d.ns[100] < 1_000_000 {
+		t.Fatal("missing external sender sample")
+	}
 }
 
 func TestWintunFirstArrival(t *testing.T) {
