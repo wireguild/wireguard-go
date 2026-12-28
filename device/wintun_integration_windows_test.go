@@ -30,6 +30,7 @@ import (
 type wintunPair struct {
 	local, remote *Device
 	stack         *netstack.Net
+	stressProbe   *net.UDPConn // only unpaced UDP stress permits a verified session replacement
 }
 
 func checkWindows(tb testing.TB, err error) {
@@ -107,7 +108,7 @@ foreach ($ip in '192.0.2.1', '2001:db8:fe::1') {
 	for i, d := range pair {
 		checkWindows(tb, d.IpcSet(fmt.Sprintf(endpoints[i], pair[i^1].ListenPort())))
 	}
-	return wintunPair{local, remote, stack}
+	return wintunPair{local: local, remote: remote, stack: stack}
 }
 
 func (p wintunPair) echo(tb testing.TB, v6 bool) *net.UDPConn {

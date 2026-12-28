@@ -41,13 +41,27 @@ func observeWindowsLoad(b *testing.B, p wintunPair) func() {
 	remote := observeSocket(p.remote.Bind(), "remote", report)
 	return func() {
 		after := nic.Stats()
-		// Fail before reporting so a recovered fault also logs its counters.
-		if after.InvalidReads > before.InvalidReads {
-			b.Error("native Wintun receive failure")
+		invalid := after.InvalidReads - before.InvalidReads
+		restarts := after.SessionRestarts - before.SessionRestarts
+		if invalid != 0 || restarts != 0 {
+			b.Logf("Wintun invalid reads=%d, session replacements=%d", invalid, restarts)
+			if p.stressProbe == nil || invalid != 1 || restarts != 1 || b.Failed() {
+				b.Error("native Wintun receive failure")
+			} else {
+				// Reuse the pre-load socket. A replacement alone does not prove
+				// that traffic still crosses the tunnel in both directions.
+				verifyEcho(b, p.stressProbe)
+				end := nic.Stats()
+				if end.InvalidReads != after.InvalidReads || end.SessionRestarts != after.SessionRestarts {
+					b.Error("Wintun failed again during the recovery probe")
+				} else {
+					report(1, "wintun-recovered")
+				}
+			}
 		}
 		report(float64(after.EmptyReads-before.EmptyReads), "wintun-empty")
-		report(float64(after.InvalidReads-before.InvalidReads), "wintun-invalid")
-		report(float64(after.SessionRestarts-before.SessionRestarts), "wintun-restarts")
+		report(float64(invalid), "wintun-invalid")
+		report(float64(restarts), "wintun-restarts")
 		report(float64(after.SendRingDrops-before.SendRingDrops), "wintun-drops")
 		q := p.stack.OutboundQueueStats()
 		report(float64(q.Dropped-queue.Dropped), "gvisor-drops")

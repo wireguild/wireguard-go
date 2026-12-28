@@ -207,3 +207,66 @@ func TestFeedbackLossAfterDrain(t *testing.T) {
 		})
 	}
 }
+
+func TestStressRecovery(t *testing.T) {
+	const name = "BenchmarkWintunLoad/udp/send/streams=4/bytes=1300"
+	const batch = "BenchmarkWintunBatchLoad/batch=1/bytes=1300/mbps=0"
+	const clean = "0 wintun-invalid 0 wintun-restarts"
+	const recovered = "1 wintun-invalid 1 wintun-restarts 1 wintun-recovered"
+	for _, tc := range []struct {
+		desc, benchmark, original, repeat string
+		runErr                            error
+		wantRuns                          int
+		wantFailure                       bool
+	}{
+		{"normal", name, clean, "", nil, 0, false},
+		{"verified", name, recovered, clean, nil, 1, false},
+		{"batch", batch, recovered, clean, nil, 1, false},
+		{"no echo", name, "1 wintun-invalid 1 wintun-restarts", "", nil, 0, true},
+		{"unrecovered", name, "1 wintun-invalid 0 wintun-restarts", "", nil, 0, true},
+		{"twice", name, recovered, recovered, nil, 1, true},
+		{"contradictory recovery", name, recovered, clean + " 1 wintun-recovered", nil, 1, true},
+		{"partial output", name, recovered, clean + "\n" + name + "-4 1 32 ns/op incomplete", nil, 1, true},
+		{"incomplete", name, recovered, "0 wintun-invalid", nil, 1, true},
+		{"failed command", name, recovered, clean, errors.New("exit status 1"), 1, true},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			var summary bytes.Buffer
+			r := runner{dir: t.TempDir(), summary: &summary}
+			const label = "load-2-branch"
+			original := tc.benchmark + "-4 60 50000000 ns/op 17 Mbit/s " + tc.original
+			rows := r.collect(label, []byte(original), nil, 1, 1)
+			calls := 0
+			r.remeasureStress(label, rows, func(pattern string) ([]byte, error) {
+				calls++
+				if want := "^" + strings.ReplaceAll(tc.benchmark, "/", "$/^") + "$"; pattern != want {
+					t.Fatalf("pattern %q, want %q", pattern, want)
+				}
+				return []byte(tc.benchmark + "-4 60 50000000 ns/op 45 Mbit/s " + tc.repeat), tc.runErr
+			})
+			if calls != tc.wantRuns || (len(r.failures) > 0) != tc.wantFailure {
+				t.Fatalf("calls=%d failures=%v", calls, r.failures)
+			}
+			raw, err := os.ReadFile(filepath.Join(r.dir, label+".txt"))
+			if err != nil || string(raw) != original {
+				t.Fatal("original measurement lost", err)
+			}
+			if tc.wantFailure {
+				if len(rows) != 0 {
+					t.Fatal("invalid sample retained")
+				}
+				return
+			}
+			want := 17.0
+			if calls == 1 {
+				want = 45
+				if !strings.Contains(summary.String(), tc.benchmark) {
+					t.Fatal("missing recovery notice")
+				}
+			}
+			if got := rows[tc.benchmark][0]["Mbit/s"]; got != want {
+				t.Fatalf("got %g want %g", got, want)
+			}
+		})
+	}
+}

@@ -148,6 +148,13 @@ func (r *runner) run(build, pattern, label string, seconds, expected, count int,
 	out, err := exec.Command(exe, args...).CombinedOutput()
 	os.Stdout.Write(out)
 	rows := r.collect(label, out, err, expected, count)
+	if build == "branch" && (strings.HasPrefix(label, "load-") || strings.HasPrefix(label, "batch-load-")) {
+		r.remeasureStress(label, rows, func(pattern string) ([]byte, error) {
+			retry := slices.Clone(args)
+			retry[1] = "-test.bench=" + pattern
+			return exec.Command(exe, retry...).CombinedOutput()
+		})
+	}
 	if profile && err == nil {
 		top, err := exec.Command("go", "tool", "pprof", "-top", "-nodecount=25", exe, path+".pprof").CombinedOutput()
 		os.Stdout.Write(top)
@@ -157,6 +164,52 @@ func (r *runner) run(build, pattern, label string, seconds, expected, count int,
 		}
 	}
 	return rows
+}
+
+// Never mix a session replacement into throughput or latency comparisons.
+// Only a successful post-load echo qualifies for one fresh measurement.
+func (r *runner) remeasureStress(label string, rows results, run func(string) ([]byte, error)) {
+	for name, samples := range rows {
+		if len(samples) != 1 {
+			continue
+		}
+		m := samples[0]
+		if m["wintun-invalid"] == 0 && m["wintun-restarts"] == 0 {
+			continue
+		}
+		delete(rows, name)
+		if m["wintun-invalid"] != 1 || m["wintun-restarts"] != 1 || m["wintun-recovered"] != 1 {
+			r.fail(label, fmt.Errorf("%s: unverified Wintun recovery", name))
+			continue
+		}
+		parts := strings.Split(name, "/")
+		for i, part := range parts {
+			parts[i] = "^" + regexp.QuoteMeta(part) + "$"
+		}
+		retry := label + "-retry-" + strings.ReplaceAll(name, "/", "-")
+		fmt.Printf("::warning::%s: %s recovered a Wintun session, repeating once\n", label, name)
+		fmt.Fprintf(r.summary, "- %s: %s recovered a Wintun session. Original excluded, repeat in %s.txt.\n", label, name, retry)
+		out, err := run(strings.Join(parts, "/"))
+		os.Stdout.Write(out)
+		before := len(r.failures)
+		repeated := r.collect(retry, out, err, 1, 1)
+		if len(r.failures) != before {
+			// A parse failure can leave a valid-looking partial result.
+			continue
+		}
+		if len(repeated[name]) != 1 {
+			r.fail(retry, fmt.Errorf("missing valid repeat for %s", name))
+			continue
+		}
+		clean := repeated[name][0]
+		invalid, haveInvalid := clean["wintun-invalid"]
+		restarts, haveRestarts := clean["wintun-restarts"]
+		if !haveInvalid || !haveRestarts || invalid != 0 || restarts != 0 || clean["wintun-recovered"] != 0 {
+			r.fail(retry, fmt.Errorf("%s: repeat requires a clean Wintun session", name))
+			continue
+		}
+		rows[name] = repeated[name]
+	}
 }
 
 func median(v []float64) float64 {

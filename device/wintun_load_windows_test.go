@@ -44,7 +44,11 @@ func BenchmarkWintunLoad(b *testing.B) {
 						// A terminal read failure closes the adapter. Keep it
 						// from invalidating subsequent UDP and TCP cases.
 						p := newWintunPair(b, defaultWintun(b), conn.NewDefaultBind())
-						verifyEcho(b, p.echo(b, false))
+						probe := p.echo(b, false)
+						verifyEcho(b, probe)
+						if network == "udp" {
+							p.stressProbe = probe
+						}
 						runWintunCase(b, p, &port, network, direction, streams, size, 0)
 					})
 				}
