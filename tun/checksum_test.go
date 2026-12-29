@@ -95,3 +95,32 @@ func BenchmarkChecksum(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkPseudoHeaderChecksum(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{{"IPv4", 4}, {"IPv6", 16}} {
+		size := tc.size
+		b.Run(tc.name, func(b *testing.B) {
+			src, dst := make([]byte, size), make([]byte, size)
+			for b.Loop() {
+				pseudoHeaderChecksumNoFold(syscall.IPPROTO_TCP, src, dst, 1420)
+			}
+		})
+	}
+}
+
+func TestPseudoHeaderChecksumCarry(t *testing.T) {
+	for _, size := range []int{4, 16} {
+		addr := make([]byte, size)
+		for i := range addr {
+			addr[i] = 0xff
+		}
+		sum := pseudoHeaderChecksumNoFold(syscall.IPPROTO_UDP, addr, addr, 0xffff)
+		want := pseudoHeaderChecksumRefNoFold(syscall.IPPROTO_UDP, addr, addr, 0xffff)
+		if got := checksum(nil, sum); got != want {
+			t.Errorf("address size %d: got %#x, want %#x", size, got, want)
+		}
+	}
+}

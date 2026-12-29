@@ -93,10 +93,13 @@ func checksum(b []byte, initial uint64) uint16 {
 }
 
 func pseudoHeaderChecksumNoFold(protocol uint8, srcAddr, dstAddr []byte, totalLen uint16) uint64 {
-	sum := checksumNoFold(srcAddr, 0)
-	sum = checksumNoFold(dstAddr, sum)
-	sum = checksumNoFold([]byte{0, protocol}, sum)
-	tmp := make([]byte, 2)
-	binary.BigEndian.PutUint16(tmp, totalLen)
-	return checksumNoFold(tmp, sum)
+	// IPv4 and IPv6 addresses contain two or eight 32-bit words in total.
+	// Their sum fits in 64 bits, so defer folding until after the payload.
+	sum := uint64(protocol) + uint64(totalLen)
+	for len(srcAddr) > 0 {
+		sum += uint64(binary.BigEndian.Uint32(srcAddr))
+		sum += uint64(binary.BigEndian.Uint32(dstAddr))
+		srcAddr, dstAddr = srcAddr[4:], dstAddr[4:]
+	}
+	return sum
 }
