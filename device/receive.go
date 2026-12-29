@@ -246,7 +246,8 @@ func (device *Device) readBatches(size, depth int, recv conn.ReceiveFunc, proces
 func (device *Device) processIncoming(batch *receiveBatch, elemsByPeer *peerBatches[QueueInboundElementsContainer]) {
 	bufsArrs, bufs, sizes, endpoints, count := batch.buffers, batch.bufs, batch.sizes, batch.endpoints, batch.count
 	// handle each packet in the batch
-	for i, size := range sizes[:count] {
+	for i := 0; i < count; i++ {
+		size := sizes[i]
 		if size < MinMessageSize {
 			continue
 		}
@@ -268,51 +269,48 @@ func (device *Device) processIncoming(batch *receiveBatch, elemsByPeer *peerBatc
 				continue
 			}
 
-			// lookup key pair
-
-			receiver := binary.LittleEndian.Uint32(
-				packet[MessageTransportOffsetReceiver:MessageTransportOffsetCounter],
-			)
-			value := device.indexTable.Lookup(receiver)
+			// Admit consecutive transport packets with the same receiver as
+			// one unit. Inspect the entire run before checking its key age.
+			first := i
+			header := binary.LittleEndian.Uint64(packet)
+			for i+1 < count && sizes[i+1] >= MessageTransportSize &&
+				binary.LittleEndian.Uint64(bufsArrs[i+1][:8]) == header {
+				i++
+			}
+			value := device.indexTable.Lookup(binary.LittleEndian.Uint32(packet[MessageTransportOffsetReceiver:]))
 			keypair := value.keypair
-			if keypair == nil {
+			if keypair == nil || time.Since(keypair.created) > RejectAfterTime {
 				continue
 			}
-
-			// check keypair expiry
-
-			if time.Since(keypair.created) > RejectAfterTime {
-				continue
-			}
-
-			// create work element
-			peer := value.peer
-			elem := device.GetInboundElement()
-			// Keep space for a batch of this segment size after TUN GRO.
-			switch {
-			case size <= len(elem.small)/count:
-				elem.packet = elem.small[:size]
-				copy(elem.packet, packet)
-			case MaxMessageSize > len(mediumBuffer{}) && size <= len(mediumBuffer{})/count:
-				elem.medium = device.pool.mediumBuffers.Get().(*mediumBuffer)
-				elem.packet = elem.medium[:size]
-				copy(elem.packet, packet)
-			default:
-				elem.packet = packet
-				elem.buffer = bufsArrs[i]
-				bufsArrs[i] = device.GetMessageBuffer()
-				bufs[i] = bufsArrs[i][:]
-			}
-			elem.keypair = keypair
-			elem.endpoint = endpoints[i]
-			elem.counter = 0
-
-			slot := elemsByPeer.slot(peer)
+			slot := elemsByPeer.slot(value.peer)
 			if slot.container == nil {
 				slot.container = device.GetInboundElementsContainer()
 				slot.container.Lock()
 			}
-			slot.container.elems = append(slot.container.elems, elem)
+			for j := first; j <= i; j++ {
+				elem := device.GetInboundElement()
+				size := sizes[j]
+				packet := bufsArrs[j][:size]
+				// Keep space for a batch of this segment size after TUN GRO.
+				switch {
+				case size <= len(elem.small)/count:
+					elem.packet = elem.small[:size]
+					copy(elem.packet, packet)
+				case MaxMessageSize > len(mediumBuffer{}) && size <= len(mediumBuffer{})/count:
+					elem.medium = device.pool.mediumBuffers.Get().(*mediumBuffer)
+					elem.packet = elem.medium[:size]
+					copy(elem.packet, packet)
+				default:
+					elem.packet = packet
+					elem.buffer = bufsArrs[j]
+					bufsArrs[j] = device.GetMessageBuffer()
+					bufs[j] = bufsArrs[j][:]
+				}
+				elem.keypair = keypair
+				elem.endpoint = endpoints[j]
+				elem.counter = 0
+				slot.container.elems = append(slot.container.elems, elem)
+			}
 			continue
 
 		// otherwise it is a fixed size & handshake related packet

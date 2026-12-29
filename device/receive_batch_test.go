@@ -4,6 +4,7 @@ package device
 
 import (
 	"encoding/binary"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -35,6 +36,58 @@ func transportBatch(indices []uint32) (*Device, *Peer, *receiveBatch) {
 		b.bufs[i][8] = byte(i)
 	}
 	return d, peer, b
+}
+
+func TestIncomingTransportRuns(t *testing.T) {
+	d, p, b := transportBatch([]uint32{1, 1, 1, 2, 3, 3, 4, 1, 1})
+	b.sizes[2] = MessageTransportSize - 1
+	defer d.releaseReceiveBatch(b)
+	var groups peerBatches[QueueInboundElementsContainer]
+	d.processIncoming(b, &groups)
+	if len(p.queue.inbound.c) != 1 || len(d.queue.decryption.c) != 1 {
+		t.Fatal("missing transport batch")
+	}
+	c := <-p.queue.inbound.c
+	if <-d.queue.decryption.c != c || len(c.elems) != 5 {
+		t.Fatal("wrong batch or packet count")
+	}
+	for i, pos := range []byte{0, 1, 3, 7, 8} {
+		e := c.elems[i]
+		if e.packet[8] != pos || e.keypair.localIndex != binary.LittleEndian.Uint32(e.packet[4:]) {
+			t.Fatalf("invalid packet or key at %d", i)
+		}
+		d.releaseInboundElement(e)
+	}
+	d.PutInboundElementsContainer(c)
+}
+
+func BenchmarkIncomingTransport(b *testing.B) {
+	for _, n := range []int{1, 4, 32} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			indices := make([]uint32, n)
+			for i := range indices {
+				indices[i] = 1
+			}
+			d, p, batch := transportBatch(indices)
+			defer d.releaseReceiveBatch(batch)
+			var groups peerBatches[QueueInboundElementsContainer]
+			for b.Loop() {
+				d.processIncoming(batch, &groups)
+				c := <-p.queue.inbound.c
+				if <-d.queue.decryption.c != c || len(c.elems) != n {
+					b.Fatal("bad batch")
+				}
+				for i, e := range c.elems {
+					// Restore headers when processIncoming took ownership of a buffer.
+					if e.buffer != nil {
+						copy(batch.bufs[i], e.packet[:8])
+					}
+					d.releaseInboundElement(e)
+				}
+				d.PutInboundElementsContainer(c)
+			}
+		})
+	}
 }
 
 func TestIncomingBufferCapacity(t *testing.T) {
