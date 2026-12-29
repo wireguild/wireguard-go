@@ -9,6 +9,8 @@ import (
 	"sync"
 )
 
+type mtuBuffer [2048]byte
+
 type WaitPool struct {
 	pool  sync.Pool
 	cond  sync.Cond
@@ -55,6 +57,7 @@ func (device *Device) PopulatePools() {
 		s := make([]*QueueOutboundElement, 0, device.BatchSize())
 		return &QueueOutboundElementsContainer{elems: s}
 	})
+	device.pool.mtuBuffers.New = func() any { return new(mtuBuffer) }
 	device.pool.mediumBuffers.New = func() any { return new(mediumBuffer) }
 	device.pool.messageBuffers = NewWaitPool(PreallocatedBuffersPerPool, func() any {
 		return new([MaxMessageSize]byte)
@@ -128,6 +131,9 @@ func (device *Device) releaseInboundElement(elem *QueueInboundElement) {
 	if elem.buffer != nil {
 		device.PutMessageBuffer(elem.buffer)
 	}
+	if elem.mtu != nil {
+		device.pool.mtuBuffers.Put(elem.mtu)
+	}
 	if elem.medium != nil {
 		device.pool.mediumBuffers.Put(elem.medium)
 	}
@@ -137,6 +143,9 @@ func (device *Device) releaseInboundElement(elem *QueueInboundElement) {
 func (device *Device) releaseOutboundElement(elem *QueueOutboundElement) {
 	if elem.buffer != nil {
 		device.PutMessageBuffer(elem.buffer)
+	}
+	if elem.mtu != nil {
+		device.pool.mtuBuffers.Put(elem.mtu)
 	}
 	device.PutOutboundElement(elem)
 }

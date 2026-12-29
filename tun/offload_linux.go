@@ -65,8 +65,34 @@ type tcpFlowKey struct {
 	isV6             bool
 }
 
+// groBuffers belongs to the serialized TUN writer. Keep compact packets
+// in place until a validated merge needs more room. Only aggregate heads
+// use scratch space, recycled after all writes in the batch complete.
+type groBuffers [][]byte
+
+const groBufferSize = 1<<16 - 1
+
+func (b *groBuffers) extend(head []byte, n int) []byte {
+	if cap(head) >= n {
+		return head[:n]
+	}
+	i := len(*b)
+	if i == cap(*b) {
+		*b = append(*b, nil)
+	} else {
+		*b = (*b)[:i+1]
+	}
+	if (*b)[i] == nil {
+		(*b)[i] = make([]byte, groBufferSize)
+	}
+	dst := (*b)[i][:n]
+	copy(dst, head)
+	return dst
+}
+
 // tcpGROTable holds flow and coalescing information for the purposes of TCP GRO.
 type tcpGROTable struct {
+	buffers     groBuffers
 	itemsByFlow map[tcpFlowKey][]tcpGROItem
 	itemsPool   [][]tcpGROItem
 }
@@ -159,6 +185,7 @@ func (t *tcpGROTable) newItems() []tcpGROItem {
 }
 
 func (t *tcpGROTable) reset() {
+	t.buffers = t.buffers[:0]
 	for k, items := range t.itemsByFlow {
 		items = items[:0]
 		t.itemsPool = append(t.itemsPool, items)
@@ -175,6 +202,7 @@ type udpFlowKey struct {
 
 // udpGROTable holds flow and coalescing information for the purposes of UDP GRO.
 type udpGROTable struct {
+	buffers     groBuffers
 	itemsByFlow map[udpFlowKey][]udpGROItem
 	itemsPool   [][]udpGROItem
 }
@@ -256,6 +284,7 @@ func (u *udpGROTable) newItems() []udpGROItem {
 }
 
 func (u *udpGROTable) reset() {
+	u.buffers = u.buffers[:0]
 	for k, items := range u.itemsByFlow {
 		items = items[:0]
 		u.itemsPool = append(u.itemsPool, items)
@@ -411,14 +440,12 @@ const (
 
 // coalesceUDPPackets attempts to coalesce pkt with the packet described by
 // item, and returns the outcome.
-func coalesceUDPPackets(pkt []byte, item *udpGROItem, bufs [][]byte, bufsOffset int, isV6 bool) coalesceResult {
+func coalesceUDPPackets(pkt []byte, item *udpGROItem, bufs [][]byte, bufsOffset int, isV6 bool, buffers *groBuffers) coalesceResult {
 	pktHead := bufs[item.bufsIndex][bufsOffset:] // the packet that will end up at the front
 	headersLen := item.iphLen + udphLen
 	coalescedLen := len(bufs[item.bufsIndex][bufsOffset:]) + len(pkt) - int(headersLen)
 
-	if cap(pktHead)-bufsOffset < coalescedLen {
-		// We don't want to allocate a new underlying array if capacity is
-		// too small.
+	if bufsOffset+coalescedLen > groBufferSize {
 		return coalesceInsufficientCap
 	}
 	if item.numMerged == 0 {
@@ -429,73 +456,47 @@ func coalesceUDPPackets(pkt []byte, item *udpGROItem, bufs [][]byte, bufsOffset 
 	if !checksumValid(pkt, item.iphLen, unix.IPPROTO_UDP, isV6) {
 		return coalescePktInvalidCSum
 	}
-	extendBy := len(pkt) - int(headersLen)
-	bufs[item.bufsIndex] = append(bufs[item.bufsIndex], make([]byte, extendBy)...)
-	copy(bufs[item.bufsIndex][bufsOffset+len(pktHead):], pkt[headersLen:])
+	head := buffers.extend(bufs[item.bufsIndex], bufsOffset+coalescedLen)
+	copy(head[bufsOffset+len(pktHead):], pkt[headersLen:])
+	bufs[item.bufsIndex] = head
 
 	item.numMerged++
 	return coalesceSuccess
 }
 
 // coalesceTCPPackets attempts to coalesce pkt with the packet described by
-// item, and returns the outcome. This function may swap bufs elements in the
-// event of a prepend as item's bufs index is already being tracked for writing
-// to a Device.
-func coalesceTCPPackets(mode canCoalesce, pkt []byte, pktBuffsIndex int, gsoSize uint16, seq uint32, pshSet bool, item *tcpGROItem, bufs [][]byte, bufsOffset int, isV6 bool) coalesceResult {
-	var pktHead []byte // the packet that will end up at the front
-	headersLen := item.iphLen + item.tcphLen
-	coalescedLen := len(bufs[item.bufsIndex][bufsOffset:]) + len(pkt) - int(headersLen)
-
-	// Copy data
-	if mode == coalescePrepend {
-		pktHead = pkt
-		if cap(pkt)-bufsOffset < coalescedLen {
-			// We don't want to allocate a new underlying array if capacity is
-			// too small.
-			return coalesceInsufficientCap
-		}
-		if pshSet {
-			return coalescePSHEnding
-		}
-		if item.numMerged == 0 {
-			if !checksumValid(bufs[item.bufsIndex][bufsOffset:], item.iphLen, unix.IPPROTO_TCP, isV6) {
-				return coalesceItemInvalidCSum
-			}
-		}
-		if !checksumValid(pkt, item.iphLen, unix.IPPROTO_TCP, isV6) {
-			return coalescePktInvalidCSum
-		}
-		item.sentSeq = seq
-		extendBy := coalescedLen - len(pktHead)
-		bufs[pktBuffsIndex] = append(bufs[pktBuffsIndex], make([]byte, extendBy)...)
-		copy(bufs[pktBuffsIndex][bufsOffset+len(pkt):], bufs[item.bufsIndex][bufsOffset+int(headersLen):])
-		// Flip the slice headers in bufs as part of prepend. The index of item
-		// is already being tracked for writing.
-		bufs[item.bufsIndex], bufs[pktBuffsIndex] = bufs[pktBuffsIndex], bufs[item.bufsIndex]
-	} else {
-		pktHead = bufs[item.bufsIndex][bufsOffset:]
-		if cap(pktHead)-bufsOffset < coalescedLen {
-			// We don't want to allocate a new underlying array if capacity is
-			// too small.
-			return coalesceInsufficientCap
-		}
-		if item.numMerged == 0 {
-			if !checksumValid(bufs[item.bufsIndex][bufsOffset:], item.iphLen, unix.IPPROTO_TCP, isV6) {
-				return coalesceItemInvalidCSum
-			}
-		}
-		if !checksumValid(pkt, item.iphLen, unix.IPPROTO_TCP, isV6) {
-			return coalescePktInvalidCSum
-		}
-		if pshSet {
-			// We are appending a segment with PSH set.
-			item.pshSet = pshSet
-			pktHead[item.iphLen+tcpFlagsOffset] |= tcpFlagPSH
-		}
-		extendBy := len(pkt) - int(headersLen)
-		bufs[item.bufsIndex] = append(bufs[item.bufsIndex], make([]byte, extendBy)...)
-		copy(bufs[item.bufsIndex][bufsOffset+len(pktHead):], pkt[headersLen:])
+// item, and returns the outcome.
+func coalesceTCPPackets(mode canCoalesce, pkt []byte, gsoSize uint16, seq uint32, pshSet bool, item *tcpGROItem, bufs [][]byte, bufsOffset int, isV6 bool, buffers *groBuffers) coalesceResult {
+	head := bufs[item.bufsIndex]
+	headersLen := int(item.iphLen + item.tcphLen)
+	n := len(head) + len(pkt) - headersLen
+	if n > groBufferSize {
+		return coalesceInsufficientCap
 	}
+	if mode == coalescePrepend && pshSet {
+		return coalescePSHEnding
+	}
+	if item.numMerged == 0 && !checksumValid(head[bufsOffset:], item.iphLen, unix.IPPROTO_TCP, isV6) {
+		return coalesceItemInvalidCSum
+	}
+	if !checksumValid(pkt, item.iphLen, unix.IPPROTO_TCP, isV6) {
+		return coalescePktInvalidCSum
+	}
+	dst := buffers.extend(head, n)
+	if mode == coalescePrepend {
+		// Move the existing payload first, since dst may alias head.
+		copy(dst[bufsOffset+len(pkt):], head[bufsOffset+headersLen:])
+		copy(dst[bufsOffset:], pkt)
+		item.sentSeq = seq
+	} else {
+		item.pshSet = pshSet
+		copy(dst[len(head):], pkt[headersLen:])
+	}
+	// A prepend replaces the header, but PSH belongs to the last segment.
+	if item.pshSet {
+		dst[bufsOffset+int(item.iphLen)+tcpFlagsOffset] |= tcpFlagPSH
+	}
+	bufs[item.bufsIndex] = dst
 
 	if gsoSize > item.gsoSize {
 		item.gsoSize = gsoSize
@@ -600,7 +601,7 @@ func tcpGRO(bufs [][]byte, offset int, pktI int, table *tcpGROTable, isV6 bool) 
 		item := items[i]
 		can := tcpPacketsCanCoalesce(pkt, uint8(iphLen), uint8(tcphLen), seq, pshSet, gsoSize, item, bufs, offset)
 		if can != coalesceUnavailable {
-			result := coalesceTCPPackets(can, pkt, pktI, gsoSize, seq, pshSet, &item, bufs, offset, isV6)
+			result := coalesceTCPPackets(can, pkt, gsoSize, seq, pshSet, &item, bufs, offset, isV6, &table.buffers)
 			switch result {
 			case coalesceSuccess:
 				table.updateAt(item, i)
@@ -832,7 +833,7 @@ func udpGRO(bufs [][]byte, offset int, pktI int, table *udpGROTable, isV6 bool) 
 	can := udpPacketsCanCoalesce(pkt, uint8(iphLen), gsoSize, item, bufs, offset)
 	var pktCSumKnownInvalid bool
 	if can == coalesceAppend {
-		result := coalesceUDPPackets(pkt, &item, bufs, offset, isV6)
+		result := coalesceUDPPackets(pkt, &item, bufs, offset, isV6, &table.buffers)
 		switch result {
 		case coalesceSuccess:
 			table.updateAt(item, len(items)-1)

@@ -34,9 +34,9 @@ func loopbackReceiver(t testing.TB, network string) (*net.UDPConn, ReceiveFunc) 
 	}
 	s := NewStdNetBind().(*StdNetBind)
 	if network == "udp6" {
-		return c, s.makeReceiveIPv6(ipv6.NewPacketConn(c), c, true)
+		return c, s.makeReceiveIPv6(ipv6.NewPacketConn(c), c, true, false)
 	}
-	return c, s.makeReceiveIPv4(ipv4.NewPacketConn(c), c, true)
+	return c, s.makeReceiveIPv4(ipv4.NewPacketConn(c), c, true, false)
 }
 
 func TestBatchAddresses(t *testing.T) {
@@ -103,5 +103,31 @@ func BenchmarkUDPBatch(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestBatchIPv6AfterIPv4(t *testing.T) {
+	receiver, _ := loopbackReceiver(t, "udp6")
+	bind := NewStdNetBind().(*StdNetBind)
+	// Simulate an address returned to the pool after an IPv4 send.
+	bind.udpAddrPool.New = func() any {
+		ip := make(net.IP, net.IPv6len)
+		ip[15] = 2
+		return &net.UDPAddr{IP: ip[:net.IPv4len]}
+	}
+	if _, _, err := bind.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	defer bind.Close()
+	ep := &StdNetEndpoint{AddrPort: receiver.LocalAddr().(*net.UDPAddr).AddrPort()}
+	if err := bind.Send([][]byte{{42}}, ep); err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var data [1]byte
+	if n, _, err := receiver.ReadFromUDP(data[:]); err != nil || n != 1 || data[0] != 42 {
+		t.Fatalf("received %d bytes %v, error %v", n, data, err)
 	}
 }

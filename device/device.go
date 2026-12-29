@@ -73,6 +73,7 @@ type Device struct {
 		outboundElementsContainer *WaitPool
 		messageBuffers            *WaitPool
 		mediumBuffers             sync.Pool
+		mtuBuffers                sync.Pool
 		inboundElements           *WaitPool
 		outboundElements          *WaitPool
 	}
@@ -516,7 +517,11 @@ func (device *Device) bindUpdateLocked() error {
 	var recvFns []conn.ReceiveFunc
 	netc := &device.net
 
-	recvFns, netc.port, err = netc.bind.Open(netc.port)
+	if bind, ok := netc.bind.(*conn.StdNetBind); ok {
+		recvFns, netc.port, err = bind.OpenWithSharedEndpoints(netc.port)
+	} else {
+		recvFns, netc.port, err = netc.bind.Open(netc.port)
+	}
 	if err != nil {
 		netc.port = 0
 		return err

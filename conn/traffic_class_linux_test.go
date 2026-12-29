@@ -55,7 +55,7 @@ func TestTrafficClassGRO(t *testing.T) {
 	msgs[2].Addr = &net.UDPAddr{IP: net.IPv6loopback}
 	eps := make([]Endpoint, len(msgs))
 	bind := NewStdNetBind().(*StdNetBind)
-	n, err := bind.splitCoalescedMessages(msgs[2:], messageBuffers(msgs), make([]int, len(msgs)), eps, 2, func([]byte) (int, error) { return 32, nil })
+	n, err := bind.splitCoalescedMessages(msgs[2:], messageBuffers(msgs), make([]int, len(msgs)), eps, 2, false, func([]byte) (int, error) { return 32, nil })
 	if err != nil || n != 3 {
 		t.Fatalf("GRO got %d messages, err %v", n, err)
 	}

@@ -1,12 +1,59 @@
 package conn
 
 import (
+	"bytes"
 	"encoding/binary"
+	"io"
 	"net"
+	"net/netip"
 	"testing"
+	"time"
 
 	"golang.org/x/net/ipv6"
 )
+
+func TestStdNetBindSingleDatagram(t *testing.T) {
+	if batchUDP {
+		t.Skip("platform uses batch I/O")
+	}
+	bind := NewStdNetBind().(*StdNetBind)
+	_, port, err := bind.Open(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bind.Close()
+	for _, host := range []string{"127.0.0.1", "::1"} {
+		t.Run(host, func(t *testing.T) {
+			addr := netip.AddrPortFrom(netip.MustParseAddr(host), port)
+			socket := bind.ipv4
+			if addr.Addr().Is6() {
+				socket = bind.ipv6
+			}
+			if socket == nil {
+				t.Skip("address family unavailable")
+			}
+			if err := socket.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			recv := bind.makeReceiver(nil, socket, false, false)
+			bufs := [][]byte{make([]byte, 64)}
+			sizes := []int{0}
+			eps := make([]Endpoint, 1)
+			for _, data := range [][]byte{{1, 2, 3}, {}, {4}} {
+				if err := bind.Send([][]byte{data}, &StdNetEndpoint{AddrPort: addr}); err != nil {
+					t.Fatal(err)
+				}
+				n, err := recv(bufs, sizes, eps)
+				if err != nil || n != 1 || !bytes.Equal(bufs[0][:sizes[0]], data) {
+					t.Fatalf("read %d datagrams, size %d, error %v", n, sizes[0], err)
+				}
+				if len(data) > 0 && (eps[0] == nil || eps[0].DstToString() != addr.String()) {
+					t.Fatalf("unexpected sender %v, want %v", eps[0], addr)
+				}
+			}
+		})
+	}
+}
 
 func TestStdNetBindReceiveFuncAfterClose(t *testing.T) {
 	bind := NewStdNetBind().(*StdNetBind)
@@ -238,7 +285,7 @@ func Test_splitCoalescedMessages(t *testing.T) {
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
 			sizes := make([]int, len(tt.msgs))
-			got, err := new(StdNetBind).splitCoalescedMessages(tt.msgs[tt.firstMsgAt:], messageBuffers(tt.msgs), sizes, make([]Endpoint, len(tt.msgs)), tt.firstMsgAt, mockGetGSOSize)
+			got, err := new(StdNetBind).splitCoalescedMessages(tt.msgs[tt.firstMsgAt:], messageBuffers(tt.msgs), sizes, make([]Endpoint, len(tt.msgs)), tt.firstMsgAt, false, mockGetGSOSize)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("err: %v", err)
 			}
@@ -288,5 +335,28 @@ func TestGSOBufferOwnership(t *testing.T) {
 	}
 	if len(m.Buffers) != 1 {
 		t.Fatal("expected a single slot for retry")
+	}
+}
+
+type shortBatchWriter struct {
+	calls int
+}
+
+func (w *shortBatchWriter) WriteBatch(msgs []ipv6.Message, flags int) (int, error) {
+	w.calls++
+	switch w.calls {
+	case 1:
+		return 1, nil
+	case 2:
+		return 0, nil
+	default:
+		return len(msgs), nil
+	}
+}
+
+func TestSendBatchNoProgress(t *testing.T) {
+	w := new(shortBatchWriter)
+	if err := sendBatch(w, make([]ipv6.Message, 2)); err != io.ErrNoProgress || w.calls != 2 {
+		t.Fatalf("got %d writes and error %v", w.calls, err)
 	}
 }

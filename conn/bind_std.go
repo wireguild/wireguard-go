@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"runtime"
@@ -23,6 +24,8 @@ import (
 var (
 	_ Bind = (*StdNetBind)(nil)
 )
+
+const batchUDP = runtime.GOOS == "linux" || runtime.GOOS == "android"
 
 // StdNetBind implements Bind for all platforms. While Windows has its own Bind
 // (see bind_windows.go), it may fall back to StdNetBind.
@@ -73,9 +76,13 @@ func newStdNetBind(config TrafficClassConfig) *StdNetBind {
 				// ipv6.Message and ipv4.Message are interchangeable as they are
 				// both aliases for x/net/internal/socket.Message.
 				msgs := make([]ipv6.Message, IdealBatchSize)
+				buffers := make(net.Buffers, len(msgs))
+				control := make([]byte, len(msgs)*controlSize)
 				for i := range msgs {
-					msgs[i].Buffers = make(net.Buffers, 1)
-					msgs[i].OOB = make([]byte, 0, controlSize)
+					// Limit capacity so GSO and control appends cannot overwrite the next message.
+					msgs[i].Buffers = buffers[i : i+1 : i+1]
+					start := i * controlSize
+					msgs[i].OOB = control[start : start : start+controlSize]
 				}
 				return &msgs
 			},
@@ -146,6 +153,16 @@ func listenNet(lc *net.ListenConfig, network string, port int) (*net.UDPConn, in
 }
 
 func (s *StdNetBind) Open(uport uint16) ([]ReceiveFunc, uint16, error) {
+	return s.open(uport, false)
+}
+
+// OpenWithSharedEndpoints is like Open, but segments from the same GRO
+// datagram may share a read-only endpoint. Copy it before calling ClearSrc.
+func (s *StdNetBind) OpenWithSharedEndpoints(uport uint16) ([]ReceiveFunc, uint16, error) {
+	return s.open(uport, true)
+}
+
+func (s *StdNetBind) open(uport uint16, shared bool) ([]ReceiveFunc, uint16, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -187,20 +204,20 @@ again:
 	var fns []ReceiveFunc
 	if v4conn != nil {
 		s.ipv4TxOffload, s.ipv4RxOffload = supportsUDPOffload(v4conn)
-		if runtime.GOOS == "linux" || runtime.GOOS == "android" {
+		if batchUDP {
 			v4pc = ipv4.NewPacketConn(v4conn)
 			s.ipv4PC = v4pc
 		}
-		fns = append(fns, s.makeReceiveIPv4(v4pc, v4conn, s.ipv4RxOffload))
+		fns = append(fns, s.makeReceiveIPv4(v4pc, v4conn, s.ipv4RxOffload, shared))
 		s.ipv4 = v4conn
 	}
 	if v6conn != nil {
 		s.ipv6TxOffload, s.ipv6RxOffload = supportsUDPOffload(v6conn)
-		if runtime.GOOS == "linux" || runtime.GOOS == "android" {
+		if batchUDP {
 			v6pc = ipv6.NewPacketConn(v6conn)
 			s.ipv6PC = v6pc
 		}
-		fns = append(fns, s.makeReceiveIPv6(v6pc, v6conn, s.ipv6RxOffload))
+		fns = append(fns, s.makeReceiveIPv6(v6pc, v6conn, s.ipv6RxOffload, shared))
 		s.ipv6 = v6conn
 	}
 	if len(fns) == 0 {
@@ -245,7 +262,7 @@ type batchWriter interface {
 func (s *StdNetBind) receiveIP(
 	br batchReader,
 	conn *net.UDPConn,
-	rxOffload bool,
+	rxOffload, shared bool,
 	bufs [][]byte,
 	sizes []int,
 	eps []Endpoint,
@@ -253,12 +270,23 @@ func (s *StdNetBind) receiveIP(
 	if len(bufs) == 0 {
 		return 0, nil
 	}
+	// Single-datagram platforms need neither ancillary data nor batch descriptors.
+	if !batchUDP {
+		size, _, _, addr, err := conn.ReadMsgUDPAddrPort(bufs[0], nil)
+		if err != nil {
+			return 0, err
+		}
+		sizes[0] = size
+		if size != 0 {
+			eps[0] = &StdNetEndpoint{AddrPort: addr}
+		}
+		return 1, nil
+	}
 	msgs := s.getMessages()
 	batch := (*msgs)[:len(bufs)]
-	const batched = runtime.GOOS == "linux" || runtime.GOOS == "android"
 	// With GRO only the tail descriptors are passed to the kernel.
 	readAt := 0
-	if batched && rxOffload {
+	if rxOffload {
 		readAt = max(0, len(batch)-IdealBatchSize/udpSegmentMaxDatagrams)
 	}
 	for i := readAt; i < len(batch); i++ {
@@ -276,19 +304,12 @@ func (s *StdNetBind) receiveIP(
 		resetMessages(batch[readAt:])
 		s.msgsPool.Put(msgs)
 	}()
-	var numMsgs int
-	if batched {
-		numMsgs, err = br.ReadBatch(batch[readAt:], 0)
-		if err == nil && rxOffload {
-			return s.splitCoalescedMessages(batch[readAt:readAt+numMsgs], bufs, sizes, eps, readAt, getGSOSize)
-		}
-	} else {
-		msg := &batch[0]
-		msg.N, msg.NN, _, msg.Addr, err = conn.ReadMsgUDP(msg.Buffers[0], msg.OOB)
-		numMsgs = 1
-	}
+	numMsgs, err := br.ReadBatch(batch[readAt:], 0)
 	if err != nil {
 		return 0, err
+	}
+	if rxOffload {
+		return s.splitCoalescedMessages(batch[readAt:readAt+numMsgs], bufs, sizes, eps, readAt, shared, getGSOSize)
 	}
 	// Endpoints can outlive the batch through roaming. Allocate in small
 	// groups so retaining a single endpoint cannot pin an entire batch.
@@ -310,7 +331,7 @@ func (s *StdNetBind) receiveIP(
 	return numMsgs, nil
 }
 
-func (s *StdNetBind) makeReceiver(pc batchReader, conn *net.UDPConn, rxOffload bool) ReceiveFunc {
+func (s *StdNetBind) makeReceiver(pc batchReader, conn *net.UDPConn, rxOffload, shared bool) ReceiveFunc {
 	if rxOffload {
 		if reader := newGROReader(conn); reader != nil {
 			// The socket owns the address storage until receiveIP has copied it.
@@ -318,24 +339,24 @@ func (s *StdNetBind) makeReceiver(pc batchReader, conn *net.UDPConn, rxOffload b
 			return func(bufs [][]byte, sizes []int, eps []Endpoint) (int, error) {
 				mu.Lock()
 				defer mu.Unlock()
-				return s.receiveIP(reader, conn, true, bufs, sizes, eps)
+				return s.receiveIP(reader, conn, true, shared, bufs, sizes, eps)
 			}
 		}
 	}
 	return func(bufs [][]byte, sizes []int, eps []Endpoint) (int, error) {
-		return s.receiveIP(pc, conn, rxOffload, bufs, sizes, eps)
+		return s.receiveIP(pc, conn, rxOffload, shared, bufs, sizes, eps)
 	}
 }
 
-func (s *StdNetBind) makeReceiveIPv4(pc *ipv4.PacketConn, conn *net.UDPConn, rxOffload bool) ReceiveFunc {
-	recv := s.makeReceiver(pc, conn, rxOffload)
+func (s *StdNetBind) makeReceiveIPv4(pc *ipv4.PacketConn, conn *net.UDPConn, rxOffload, shared bool) ReceiveFunc {
+	recv := s.makeReceiver(pc, conn, rxOffload, shared)
 	return func(bufs [][]byte, sizes []int, eps []Endpoint) (n int, err error) {
 		return recv(bufs, sizes, eps)
 	}
 }
 
-func (s *StdNetBind) makeReceiveIPv6(pc *ipv6.PacketConn, conn *net.UDPConn, rxOffload bool) ReceiveFunc {
-	recv := s.makeReceiver(pc, conn, rxOffload)
+func (s *StdNetBind) makeReceiveIPv6(pc *ipv6.PacketConn, conn *net.UDPConn, rxOffload, shared bool) ReceiveFunc {
+	recv := s.makeReceiver(pc, conn, rxOffload, shared)
 	return func(bufs [][]byte, sizes []int, eps []Endpoint) (n int, err error) {
 		return recv(bufs, sizes, eps)
 	}
@@ -344,7 +365,7 @@ func (s *StdNetBind) makeReceiveIPv6(pc *ipv6.PacketConn, conn *net.UDPConn, rxO
 // TODO: When all Binds handle IdealBatchSize, remove this dynamic function and
 // rename the IdealBatchSize constant to BatchSize.
 func (s *StdNetBind) BatchSize() int {
-	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
+	if batchUDP {
 		return IdealBatchSize
 	}
 	return 1
@@ -423,20 +444,25 @@ func (s *StdNetBind) SendWithTrafficClass(bufs [][]byte, endpoint Endpoint, clas
 		return syscall.EAFNOSUPPORT
 	}
 
+	if !batchUDP {
+		addr := endpoint.(*StdNetEndpoint).AddrPort
+		for _, buf := range bufs {
+			if _, err := conn.WriteToUDPAddrPort(buf, addr); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	msgs := s.getMessages()
 	var used int
 	ua := s.udpAddrPool.Get().(*net.UDPAddr)
 	defer s.udpAddrPool.Put(ua)
-	if is6 {
-		as16 := endpoint.DstIP().As16()
-		copy(ua.IP, as16[:])
-		ua.IP = ua.IP[:16]
-	} else {
-		as4 := endpoint.DstIP().As4()
-		copy(ua.IP, as4[:])
-		ua.IP = ua.IP[:4]
-	}
-	ua.Port = int(endpoint.(*StdNetEndpoint).Port())
+	// The pooled address may have been used with the other address family.
+	addr := endpoint.(*StdNetEndpoint).AddrPort
+	ua.IP = append(ua.IP[:0], addr.Addr().AsSlice()...)
+	ua.Zone = addr.Addr().Zone()
+	ua.Port = int(addr.Port())
 	var (
 		retried bool
 		err     error
@@ -444,7 +470,7 @@ func (s *StdNetBind) SendWithTrafficClass(bufs [][]byte, endpoint Endpoint, clas
 retry:
 	if offload {
 		used = coalesceMessages(ua, endpoint.(*StdNetEndpoint), bufs, *msgs, setGSOSize, classes, mask)
-		err = s.send(conn, br, (*msgs)[:used])
+		err = sendBatch(br, (*msgs)[:used])
 		if used < len(bufs) {
 			resetGSOVectors((*msgs)[:used])
 		}
@@ -471,7 +497,7 @@ retry:
 				setTrafficClass(&(*msgs)[i].OOB, is6, classes[i]&mask)
 			}
 		}
-		err = s.send(conn, br, (*msgs)[:used])
+		err = sendBatch(br, (*msgs)[:used])
 	}
 	s.putMessages(msgs, used)
 	if retried {
@@ -480,29 +506,18 @@ retry:
 	return err
 }
 
-func (s *StdNetBind) send(conn *net.UDPConn, pc batchWriter, msgs []ipv6.Message) error {
-	var (
-		n     int
-		err   error
-		start int
-	)
-	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
-		for {
-			n, err = pc.WriteBatch(msgs[start:], 0)
-			if err != nil || n == len(msgs[start:]) {
-				break
-			}
-			start += n
+func sendBatch(pc batchWriter, msgs []ipv6.Message) error {
+	for len(msgs) > 0 {
+		n, err := pc.WriteBatch(msgs, 0)
+		if err != nil {
+			return err
 		}
-	} else {
-		for _, msg := range msgs {
-			_, _, err = conn.WriteMsgUDP(msg.Buffers[0], msg.OOB, msg.Addr.(*net.UDPAddr))
-			if err != nil {
-				break
-			}
+		if n == 0 {
+			return io.ErrNoProgress
 		}
+		msgs = msgs[n:]
 	}
-	return err
+	return nil
 }
 
 const (
@@ -579,8 +594,8 @@ func (s *StdNetBind) readEndpoint(ep *StdNetEndpoint, msg *ipv6.Message) {
 }
 
 // A GRO datagram has one address, packet info and traffic class. Decode these
-// once, but give each segment an independent endpoint for roaming and ClearSrc.
-func (s *StdNetBind) splitCoalescedMessages(msgs []ipv6.Message, bufs [][]byte, sizes []int, eps []Endpoint, firstMsgAt int, getGSO getGSOFunc) (int, error) {
+// once. Ordinary Open callers still get independent mutable endpoints.
+func (s *StdNetBind) splitCoalescedMessages(msgs []ipv6.Message, bufs [][]byte, sizes []int, eps []Endpoint, firstMsgAt int, shared bool, getGSO getGSOFunc) (int, error) {
 	n := 0
 	var endpoints []StdNetEndpoint
 	for i := range msgs {
@@ -597,22 +612,31 @@ func (s *StdNetBind) splitCoalescedMessages(msgs []ipv6.Message, bufs [][]byte, 
 		}
 		var ep StdNetEndpoint
 		s.readEndpoint(&ep, msg)
+		var common *StdNetEndpoint
+		if shared && size < msg.N {
+			common = new(StdNetEndpoint)
+			*common = ep
+		}
 		payload := msg.Buffers[0][:msg.N]
 		for len(payload) > 0 {
 			if n > firstMsgAt+i {
 				return n, errors.New("splitting coalesced packet resulted in overflow")
 			}
-			if len(endpoints) == 0 {
-				// Include one slot for each unread datagram.
-				remaining := (len(payload)+size-1)/size + len(msgs) - i - 1
-				endpoints = make([]StdNetEndpoint, min(8, remaining))
+			if common != nil {
+				eps[n] = common
+			} else {
+				if len(endpoints) == 0 {
+					// Include one slot for each unread datagram.
+					remaining := (len(payload)+size-1)/size + len(msgs) - i - 1
+					endpoints = make([]StdNetEndpoint, min(8, remaining))
+				}
+				endpoints[0] = ep
+				eps[n] = &endpoints[0]
+				endpoints = endpoints[1:]
 			}
 			end := min(size, len(payload))
 			sizes[n] = copy(bufs[n], payload[:end])
 			payload = payload[end:]
-			endpoints[0] = ep
-			eps[n] = &endpoints[0]
-			endpoints = endpoints[1:]
 			n++
 		}
 	}

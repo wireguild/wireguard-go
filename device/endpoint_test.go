@@ -8,6 +8,9 @@ package device
 import (
 	"math/rand"
 	"net/netip"
+	"testing"
+
+	"github.com/wireguild/wireguard-go/conn"
 )
 
 type DummyEndpoint struct {
@@ -46,4 +49,20 @@ func (e *DummyEndpoint) DstIP() netip.Addr {
 
 func (e *DummyEndpoint) SrcIP() netip.Addr {
 	return e.src
+}
+
+func TestClearSharedEndpointSource(t *testing.T) {
+	d := new(Device)
+	d.net.bind = &fakeBindSized{1}
+	shared := &conn.StdNetEndpoint{AddrPort: netip.MustParseAddrPort("192.0.2.1:42")}
+	a, b := &Peer{device: d}, &Peer{device: d}
+	a.SetEndpointFromPacket(shared)
+	b.SetEndpointFromPacket(shared)
+	a.markEndpointSrcForClearing()
+	if err := a.SendBuffers(nil); err != nil {
+		t.Fatal(err)
+	}
+	if a.endpoint.val == shared || b.endpoint.val != shared || a.endpoint.val.DstToString() != shared.DstToString() {
+		t.Fatal("clearing a source must detach only the sending peer")
+	}
 }

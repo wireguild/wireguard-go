@@ -52,7 +52,7 @@ func BenchmarkReceiveIP(b *testing.B) {
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				n, err := bind.receiveIP(r, nil, tc.gro, bufs, sizes, eps)
+				n, err := bind.receiveIP(r, nil, tc.gro, false, bufs, sizes, eps)
 				if err != nil || n != tc.count {
 					b.Fatalf("received %d packets, error %v", n, err)
 				}
@@ -93,7 +93,7 @@ func TestReceiveGROBatch(t *testing.T) {
 	sizes := make([]int, len(bufs))
 	eps := make([]Endpoint, len(bufs))
 	for _, segments := range []int{1, 64, 65, 2} {
-		n, err := bind.receiveIP(groReader{segments}, nil, true, bufs, sizes, eps)
+		n, err := bind.receiveIP(groReader{segments}, nil, true, false, bufs, sizes, eps)
 		if segments*2 > len(bufs) {
 			if err == nil {
 				t.Fatal("expected split overflow")
@@ -125,7 +125,7 @@ func TestReceiveEndpointLifetime(t *testing.T) {
 	sizes, eps := make([]int, r.count), make([]Endpoint, r.count)
 	receive := func() {
 		t.Helper()
-		if n, err := bind.receiveIP(r, nil, false, bufs, sizes, eps); n != r.count || err != nil {
+		if n, err := bind.receiveIP(r, nil, false, false, bufs, sizes, eps); n != r.count || err != nil {
 			t.Fatalf("received %d packets, error %v", n, err)
 		}
 	}
@@ -156,7 +156,7 @@ func BenchmarkReceiveIPGRO(b *testing.B) {
 			eps := make([]Endpoint, len(bufs))
 			b.ReportAllocs()
 			for b.Loop() {
-				n, err := bind.receiveIP(groReader{segments}, nil, true, bufs, sizes, eps)
+				n, err := bind.receiveIP(groReader{segments}, nil, true, false, bufs, sizes, eps)
 				if err != nil || n != 2*segments {
 					b.Fatalf("received %d packets, error %v", n, err)
 				}
@@ -181,7 +181,7 @@ func TestGROEndpointOwnership(t *testing.T) {
 	eps := make([]Endpoint, 2)
 	bufs := [][]byte{make([]byte, 2), msg.Buffers[0]}
 	sizes := make([]int, 2)
-	n, err := bind.splitCoalescedMessages([]ipv6.Message{msg}, bufs, sizes, eps, 1, func([]byte) (int, error) { return 2, nil })
+	n, err := bind.splitCoalescedMessages([]ipv6.Message{msg}, bufs, sizes, eps, 1, false, func([]byte) (int, error) { return 2, nil })
 	if err != nil || n != 2 || sizes[1] != 1 || bufs[1][0] != 3 {
 		t.Fatalf("invalid split: %v %d %v", err, n, sizes)
 	}
@@ -228,7 +228,7 @@ func BenchmarkGROPayload(b *testing.B) {
 			eps := make([]Endpoint, len(bufs))
 			b.ReportAllocs()
 			for b.Loop() {
-				n, err := bind.receiveIP(r, nil, true, bufs, sizes, eps)
+				n, err := bind.receiveIP(r, nil, true, false, bufs, sizes, eps)
 				if err != nil || n != segments {
 					b.Fatal(n, err)
 				}
@@ -250,8 +250,32 @@ func TestGROShortFirstBuffer(t *testing.T) {
 	r := &payloadReader{data: []byte{1, 2, 3}, addr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4()}, oob: make([]byte, 0, gsoControlSize)}
 	setGSOSize(&r.oob, 1)
 	(*unix.Cmsghdr)(unsafe.Pointer(&r.oob[0])).Type = unix.UDP_GRO
-	n, err := bind.receiveIP(r, nil, true, bufs, sizes, eps)
+	n, err := bind.receiveIP(r, nil, true, false, bufs, sizes, eps)
 	if err != nil || n != 3 || bufs[2][0] != 3 {
 		t.Fatalf("truncated GRO datagram: n=%d err=%v", n, err)
+	}
+}
+
+func TestSharedGROEndpoints(t *testing.T) {
+	bind := NewStdNetBind().(*StdNetBind)
+	bufs := make([][]byte, IdealBatchSize)
+	for i := range bufs {
+		bufs[i] = make([]byte, 128)
+	}
+	eps := make([]Endpoint, len(bufs))
+	sizes := make([]int, len(bufs))
+	for _, segments := range []int{32, 1} {
+		n, err := bind.receiveIP(groReader{segments}, nil, true, true, bufs, sizes, eps)
+		if err != nil || n != 2*segments {
+			t.Fatalf("received %d packets, error %v", n, err)
+		}
+		if eps[0] == eps[segments] {
+			t.Fatal("different datagrams shared an endpoint")
+		}
+		for i := range n {
+			if eps[i] != eps[i/segments*segments] || eps[i].(*StdNetEndpoint).Port() != uint16(i/segments+1) {
+				t.Fatalf("wrong endpoint for segment %d", i)
+			}
+		}
 	}
 }

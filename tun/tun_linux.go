@@ -345,6 +345,9 @@ func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
 	)
 	tun.toWrite = tun.toWrite[:0]
 	if tun.vnetHdr {
+		// Keep writer-owned scratch slices out of the caller's batch.
+		var local [conn.IdealBatchSize][]byte
+		bufs = append(local[:0], bufs...)
 		err := handleGRO(bufs, offset, tun.tcpGROTable, tun.udpGROTable, tun.udpGSO, &tun.toWrite)
 		if err != nil {
 			return 0, err

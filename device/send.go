@@ -46,10 +46,11 @@ import (
 
 type QueueOutboundElement struct {
 	trafficClass byte
-	buffer       *[MaxMessageSize]byte // nil for inline packets
-	packet       []byte                // slice of buffer or small
-	nonce        uint64                // nonce for encryption
-	keypair      *Keypair              // keypair for encryption
+	buffer       *[MaxMessageSize]byte
+	mtu          *mtuBuffer
+	packet       []byte   // slice of buffer, mtu or small
+	nonce        uint64   // nonce for encryption
+	keypair      *Keypair // keypair for encryption
 	small        [96]byte
 }
 
@@ -64,12 +65,33 @@ func (device *Device) NewOutboundElement() *QueueOutboundElement {
 	return elem
 }
 
+// nextTUNElement keeps the full read buffer at the TUN when the queued
+// packet fits in smaller storage, including worst-case padding and the tag.
+func (device *Device) nextTUNElement(elem *QueueOutboundElement) *QueueOutboundElement {
+	need := len(elem.packet) + MessageTransportSize + PaddingMultiple - 1
+	dst := elem.small[:]
+	if need > len(dst) {
+		if MaxMessageSize <= len(mtuBuffer{}) || need > len(mtuBuffer{}) {
+			return device.NewOutboundElement()
+		}
+		elem.mtu = device.pool.mtuBuffers.Get().(*mtuBuffer)
+		dst = elem.mtu[:]
+	}
+	dst = dst[MessageTransportHeaderSize : MessageTransportHeaderSize+len(elem.packet)]
+	copy(dst, elem.packet)
+	elem.packet = dst
+	next := device.GetOutboundElement()
+	next.buffer, elem.buffer = elem.buffer, nil
+	return next
+}
+
 // clearPointers clears elem fields that contain pointers.
 // This makes the garbage collector's life easier and
 // avoids accidentally keeping other objects around unnecessarily.
 // It also reduces the possible collateral damage from use-after-free bugs.
 func (elem *QueueOutboundElement) clearPointers() {
 	elem.buffer = nil
+	elem.mtu = nil
 	elem.packet = nil
 	elem.keypair = nil
 }
@@ -276,18 +298,8 @@ func (device *Device) RoutineReadFromTUN() {
 				slot.container = device.GetOutboundElementsContainer()
 			}
 			slot.container.elems = append(slot.container.elems, elem)
-			// Leave room for the header, maximum padding and authentication tag.
-			if len(elem.packet) <= len(elem.small)-MessageTransportSize-(PaddingMultiple-1) {
-				next := device.GetOutboundElement()
-				next.buffer, elem.buffer = elem.buffer, nil
-				elems[i] = next
-				dst := elem.small[offset : offset+len(elem.packet)]
-				copy(dst, elem.packet)
-				elem.packet = dst
-			} else {
-				elems[i] = device.NewOutboundElement()
-				bufs[i] = elems[i].buffer[:]
-			}
+			elems[i] = device.nextTUNElement(elem)
+			bufs[i] = elems[i].buffer[:]
 		}
 
 		for _, group := range elemsByPeer.groups {
@@ -473,6 +485,8 @@ func (device *Device) RoutineEncryption(id int) {
 			header := elem.small[:MessageTransportHeaderSize]
 			if elem.buffer != nil {
 				header = elem.buffer[:MessageTransportHeaderSize]
+			} else if elem.mtu != nil {
+				header = elem.mtu[:MessageTransportHeaderSize]
 			}
 
 			fieldType := header[0:4]

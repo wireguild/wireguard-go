@@ -133,6 +133,13 @@ func (peer *Peer) sendBuffers(buffers [][]byte, classes []byte) error {
 		return errors.New("no known endpoint for peer")
 	}
 	if peer.endpoint.clearSrcOnTx {
+		// GRO segments can reach different peers. Never mutate their
+		// shared endpoint, even when clearing a stale source route.
+		if ep, ok := endpoint.(*conn.StdNetEndpoint); ok {
+			private := *ep
+			endpoint = &private
+			peer.endpoint.val = endpoint
+		}
 		endpoint.ClearSrc()
 		peer.endpoint.clearSrcOnTx = false
 	}

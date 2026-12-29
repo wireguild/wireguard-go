@@ -798,3 +798,100 @@ func Test_handleGRO_invalidItemCsumClearsVirtioNetHdr(t *testing.T) {
 		}
 	}
 }
+
+func TestGROCompactHeads(t *testing.T) {
+	tcp, udp := newTCPGROTable(), newUDPGROTable()
+	var first *byte
+	for run := range 2 {
+		packets := [][]byte{
+			udp4Packet(ip4PortA, ip4PortB, 1400),
+			udp4Packet(ip4PortA, ip4PortC, 1400),
+			tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 1400, 1401),
+			udp4Packet(ip4PortA, ip4PortB, 1400),
+			udp4Packet(ip4PortA, ip4PortC, 1400),
+			tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 1400, 1),
+			tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 1400, 2801),
+			udp6Packet(ip6PortA, ip6PortB, 1400),
+			flipUDP4Checksum(udp4Packet(ip4PortA, ip4PortB, 1400)),
+		}
+		for i, p := range packets {
+			packets[i] = p[:len(p):len(p)]
+		}
+		var out []int
+		if err := handleGRO(packets, offset, tcp, udp, true, &out); err != nil {
+			t.Fatal(err)
+		}
+		if len(out) != 5 || len(tcp.buffers) != 1 || len(udp.buffers) != 2 {
+			t.Fatalf("unexpected writes %v or scratch usage TCP=%d UDP=%d", out, len(tcp.buffers), len(udp.buffers))
+		}
+		if run == 1 && first != &packets[0][0] {
+			t.Fatal("scratch not reused")
+		}
+		first = &packets[0][0]
+		for i, want := range []int{2, 2, 3} {
+			var sizes [3]int
+			dst := [][]byte{make([]byte, 1500), make([]byte, 1500), make([]byte, 1500)}
+			n, err := handleVirtioRead(packets[i], dst, sizes[:], 0)
+			if err != nil || n != want {
+				t.Fatalf("flow %d split into %d packets, error %v", i, n, err)
+			}
+			for j := range n {
+				if i == 2 {
+					h := header.TCP(dst[j][20:])
+					if h.SequenceNumber() != uint32(1+j*1400) {
+						t.Fatalf("wrong TCP sequence %d", h.SequenceNumber())
+					}
+				} else if dst[j][19] != byte(2+i) {
+					t.Fatal("UDP flows overlapped")
+				}
+			}
+		}
+		tcp.reset()
+		udp.reset()
+	}
+}
+
+func TestGROBufferGrowth(t *testing.T) {
+	var scratch groBuffers
+	for _, count := range []int{5, 2, conn.IdealBatchSize / 2} {
+		scratch = scratch[:0]
+		for i := range count {
+			dst := scratch.extend([]byte{byte(i)}, 2048)
+			if len(dst) != 2048 {
+				t.Fatal("incorrect aggregate length")
+			}
+		}
+		for i := range count {
+			if scratch[i][0] != byte(i) {
+				t.Fatalf("aggregate %d overwritten", i)
+			}
+		}
+	}
+}
+
+func TestGROPrependPreservesPSH(t *testing.T) {
+	for _, compact := range []bool{false, true} {
+		pkts := [][]byte{
+			tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck|header.TCPFlagPsh, 100, 101),
+			tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 1),
+		}
+		// Replacing a zero word with 0xffff preserves the TCP checksum.
+		pkts[0][offset+40], pkts[0][offset+41] = 0xff, 0xff
+		if compact {
+			for i, p := range pkts {
+				pkts[i] = p[:len(p):len(p)]
+			}
+		}
+		var out []int
+		if err := handleGRO(pkts, offset, newTCPGROTable(), newUDPGROTable(), true, &out); err != nil || len(out) != 1 {
+			t.Fatalf("GRO: writes %v, error %v", out, err)
+		}
+		dst := [][]byte{make([]byte, 150), make([]byte, 150)}
+		if n, err := handleVirtioRead(pkts[out[0]], dst, make([]int, 2), 0); err != nil || n != 2 {
+			t.Fatalf("GSO: %d packets, error %v", n, err)
+		}
+		if dst[0][40] != 0 || dst[1][40] != 0xff || dst[0][20+tcpFlagsOffset]&tcpFlagPSH != 0 || dst[1][20+tcpFlagsOffset]&tcpFlagPSH == 0 {
+			t.Errorf("compact=%t: wrong payload order or lost final PSH", compact)
+		}
+	}
+}

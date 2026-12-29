@@ -29,6 +29,7 @@ type QueueHandshakeElement struct {
 type mediumBuffer [8192]byte
 
 type QueueInboundElement struct {
+	mtu      *mtuBuffer
 	medium   *mediumBuffer
 	buffer   *[MaxMessageSize]byte
 	packet   []byte
@@ -49,6 +50,7 @@ type QueueInboundElementsContainer struct {
 // It also reduces the possible collateral damage from use-after-free bugs.
 func (elem *QueueInboundElement) clearPointers() {
 	elem.buffer = nil
+	elem.mtu = nil
 	elem.medium = nil
 	elem.packet = nil
 	elem.keypair = nil
@@ -291,12 +293,17 @@ func (device *Device) processIncoming(batch *receiveBatch, elemsByPeer *peerBatc
 				elem := device.GetInboundElement()
 				size := sizes[j]
 				packet := bufsArrs[j][:size]
-				// Keep space for a batch of this segment size after TUN GRO.
+				// A large batch would otherwise pin one full GRO buffer per
+				// packet while it waits for decryption and the TUN writer.
 				switch {
-				case size <= len(elem.small)/count:
+				case size <= len(elem.small):
 					elem.packet = elem.small[:size]
 					copy(elem.packet, packet)
-				case MaxMessageSize > len(mediumBuffer{}) && size <= len(mediumBuffer{})/count:
+				case MaxMessageSize > len(mtuBuffer{}) && size <= len(mtuBuffer{}):
+					elem.mtu = device.pool.mtuBuffers.Get().(*mtuBuffer)
+					elem.packet = elem.mtu[:size]
+					copy(elem.packet, packet)
+				case MaxMessageSize > len(mediumBuffer{}) && size <= len(mediumBuffer{}):
 					elem.medium = device.pool.mediumBuffers.Get().(*mediumBuffer)
 					elem.packet = elem.medium[:size]
 					copy(elem.packet, packet)
@@ -553,6 +560,21 @@ func (device *Device) RoutineHandshake(id int) {
 	}
 }
 
+// The TUN grows only the heads of packets that actually coalesce.
+func (elem *QueueInboundElement) tunBuffer() []byte {
+	n := MessageTransportOffsetContent + len(elem.packet)
+	switch {
+	case elem.buffer != nil:
+		return elem.buffer[:n]
+	case elem.medium != nil:
+		return elem.medium[:n]
+	case elem.mtu != nil:
+		return elem.mtu[:n]
+	default:
+		return elem.small[:n]
+	}
+}
+
 func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 	device := peer.device
 	defer func() {
@@ -639,13 +661,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 					continue
 				}
 			}
-			buf := elem.small[:]
-			if elem.buffer != nil {
-				buf = elem.buffer[:]
-			} else if elem.medium != nil {
-				buf = elem.medium[:]
-			}
-			bufs = append(bufs, buf[:MessageTransportOffsetContent+len(elem.packet)])
+			bufs = append(bufs, elem.tunBuffer())
 		}
 
 		peer.rxBytes.Add(rxBytesLen)
