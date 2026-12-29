@@ -213,10 +213,13 @@ again:
 	return fns, uint16(port), nil
 }
 
-func (s *StdNetBind) putMessages(msgs *[]ipv6.Message) {
-	for i := range *msgs {
-		(*msgs)[i].OOB = (*msgs)[i].OOB[:0]
-		(*msgs)[i] = ipv6.Message{Buffers: (*msgs)[i].Buffers, OOB: (*msgs)[i].OOB}
+func (s *StdNetBind) putMessages(msgs *[]ipv6.Message, used int) {
+	for i := range (*msgs)[:used] {
+		m := &(*msgs)[i]
+		m.Buffers[0] = nil
+		m.OOB = m.OOB[:0]
+		m.Addr = nil
+		m.N, m.NN, m.Flags = 0, 0, 0
 	}
 	s.msgsPool.Put(msgs)
 }
@@ -251,7 +254,8 @@ func (s *StdNetBind) receiveIP(
 		(*msgs)[i].Buffers[0] = bufs[i]
 		(*msgs)[i].OOB = (*msgs)[i].OOB[:cap((*msgs)[i].OOB)]
 	}
-	defer s.putMessages(msgs)
+	// GRO reads into the tail of the batch before splitting into the front.
+	defer s.putMessages(msgs, len(*msgs))
 	var numMsgs int
 	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
 		if rxOffload {
@@ -390,7 +394,7 @@ func (s *StdNetBind) SendWithTrafficClass(bufs [][]byte, endpoint Endpoint, clas
 	}
 
 	msgs := s.getMessages()
-	defer s.putMessages(msgs)
+	var used int
 	ua := s.udpAddrPool.Get().(*net.UDPAddr)
 	defer s.udpAddrPool.Put(ua)
 	if is6 {
@@ -409,8 +413,8 @@ func (s *StdNetBind) SendWithTrafficClass(bufs [][]byte, endpoint Endpoint, clas
 	)
 retry:
 	if offload {
-		n := coalesceMessages(ua, endpoint.(*StdNetEndpoint), bufs, *msgs, setGSOSize, classes, mask)
-		err = s.send(conn, br, (*msgs)[:n])
+		used = coalesceMessages(ua, endpoint.(*StdNetEndpoint), bufs, *msgs, setGSOSize, classes, mask)
+		err = s.send(conn, br, (*msgs)[:used])
 		if err != nil && offload && errShouldDisableUDPGSO(err) {
 			offload = false
 			s.mu.Lock()
@@ -424,6 +428,8 @@ retry:
 			goto retry
 		}
 	} else {
+		// A GSO retry needs a separate message for every datagram.
+		used = len(bufs)
 		for i := range bufs {
 			(*msgs)[i].Addr = ua
 			(*msgs)[i].Buffers[0] = bufs[i]
@@ -432,8 +438,9 @@ retry:
 				setTrafficClass(&(*msgs)[i].OOB, is6, classes[i]&mask)
 			}
 		}
-		err = s.send(conn, br, (*msgs)[:len(bufs)])
+		err = s.send(conn, br, (*msgs)[:used])
 	}
+	s.putMessages(msgs, used)
 	if retried {
 		return ErrUDPGSODisabled{onLaddr: conn.LocalAddr().String(), RetryErr: err}
 	}
