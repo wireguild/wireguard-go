@@ -11,6 +11,7 @@ package tun
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"syscall"
@@ -85,14 +86,18 @@ func (tun *NativeTun) routineHackListener() {
 			if last != up {
 				// If the tunnel is up, it reports that write() is
 				// allowed but we provided invalid data.
-				tun.events <- EventUp
+				if !tun.sendEvent(EventUp) {
+					return
+				}
 				last = up
 			}
 		case unix.EIO:
 			if last != down {
 				// If the tunnel is down, it reports that no I/O
 				// is possible, without checking our provided data.
-				tun.events <- EventDown
+				if !tun.sendEvent(EventDown) {
+					return
+				}
 				last = down
 			}
 		default:
@@ -118,6 +123,7 @@ func createNetlinkSocket() (int, error) {
 	}
 	err = unix.Bind(sock, saddr)
 	if err != nil {
+		unix.Close(sock)
 		return -1, err
 	}
 	return sock, nil
@@ -131,6 +137,7 @@ func (tun *NativeTun) routineNetlinkListener() {
 		tun.netlinkCancel.Close()
 	}()
 
+	wasEverUp := false
 	for msg := make([]byte, 1<<16); ; {
 		var err error
 		var msgn int
@@ -155,7 +162,6 @@ func (tun *NativeTun) routineNetlinkListener() {
 		default:
 		}
 
-		wasEverUp := false
 		for remain := msg[:msgn]; len(remain) >= unix.SizeofNlMsghdr; {
 
 			hdr := *(*unix.NlMsghdr)(unsafe.Pointer(&remain[0]))
@@ -178,7 +184,9 @@ func (tun *NativeTun) routineNetlinkListener() {
 				}
 
 				if info.Flags&unix.IFF_RUNNING != 0 {
-					tun.events <- EventUp
+					if !tun.sendEvent(EventUp) {
+						return
+					}
 					wasEverUp = true
 				}
 
@@ -187,11 +195,15 @@ func (tun *NativeTun) routineNetlinkListener() {
 					// This avoids a startup race with HackListener, which
 					// might detect Up before we have finished reporting Down.
 					if wasEverUp {
-						tun.events <- EventDown
+						if !tun.sendEvent(EventDown) {
+							return
+						}
 					}
 				}
 
-				tun.events <- EventMTUUpdate
+				if !tun.sendEvent(EventMTUUpdate) {
+					return
+				}
 
 			default:
 				remain = remain[hdr.Len:]
@@ -355,18 +367,30 @@ func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
 		offset -= virtioNetHdrLen
 	} else {
 		for i := range bufs {
+			if offset < 0 || offset >= len(bufs[i]) {
+				return 0, io.ErrShortBuffer
+			}
 			tun.toWrite = append(tun.toWrite, i)
 		}
 	}
 	for _, bufsI := range tun.toWrite {
-		n, err := tun.tunFile.Write(bufs[bufsI][offset:])
+		packet := bufs[bufsI][offset:]
+		_, err := tun.tunFile.Write(packet)
 		if errors.Is(err, syscall.EBADFD) {
 			return total, os.ErrClosed
 		}
 		if err != nil {
 			errs = errors.Join(errs, err)
 		} else {
-			total += n
+			total++
+			// A single virtio write can represent several original packets.
+			if tun.vnetHdr && len(tun.toWrite) < len(bufs) {
+				var hdr virtioNetHdr
+				hdr.decode(packet)
+				if hdr.gsoSize != 0 {
+					total += (len(packet) - virtioNetHdrLen - int(hdr.hdrLen) - 1) / int(hdr.gsoSize)
+				}
+			}
 		}
 	}
 	return total, errs
@@ -458,6 +482,9 @@ func (tun *NativeTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) 
 	case err := <-tun.errors:
 		return 0, err
 	default:
+		if len(bufs) == 0 || len(sizes) < len(bufs) || offset < 0 || offset >= len(bufs[0]) {
+			return 0, io.ErrShortBuffer
+		}
 		readInto := bufs[0][offset:]
 		if tun.vnetHdr {
 			readInto = tun.readBuff[:]
@@ -562,6 +589,7 @@ func CreateTUN(name string, mtu int) (Device, error) {
 
 	ifr, err := unix.NewIfreq(name)
 	if err != nil {
+		unix.Close(nfd)
 		return nil, err
 	}
 	// IFF_VNET_HDR enables the "tun status hack" via routineHackListener()
@@ -569,6 +597,7 @@ func CreateTUN(name string, mtu int) (Device, error) {
 	ifr.SetUint16(unix.IFF_TUN | unix.IFF_NO_PI | unix.IFF_VNET_HDR)
 	err = unix.IoctlIfreq(nfd, unix.TUNSETIFF, ifr)
 	if err != nil {
+		unix.Close(nfd)
 		return nil, err
 	}
 
@@ -581,7 +610,11 @@ func CreateTUN(name string, mtu int) (Device, error) {
 	// Note that the above -- open,ioctl,nonblock -- must happen prior to handing it to netpoll as below this line.
 
 	fd := os.NewFile(uintptr(nfd), cloneDevicePath)
-	return CreateTUNFromFile(fd, mtu)
+	tun, err := CreateTUNFromFile(fd, mtu)
+	if err != nil {
+		fd.Close()
+	}
+	return tun, err
 }
 
 // CreateTUNFromFile creates a Device from an os.File with the provided MTU.
@@ -622,15 +655,14 @@ func CreateTUNFromFile(file *os.File, mtu int) (Device, error) {
 		return nil, err
 	}
 
-	tun.hackListenerClosed.Lock()
-	go tun.routineNetlinkListener()
-	go tun.routineHackListener() // cross namespace
-
-	err = tun.setMTU(mtu)
-	if err != nil {
+	if err := tun.setMTU(mtu); err != nil {
+		tun.netlinkCancel.Close()
 		unix.Close(tun.netlinkSock)
 		return nil, err
 	}
+	tun.hackListenerClosed.Lock()
+	go tun.routineNetlinkListener()
+	go tun.routineHackListener() // cross namespace
 
 	return tun, nil
 }

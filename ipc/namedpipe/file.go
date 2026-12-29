@@ -95,7 +95,6 @@ func (f *file) closeHandle() {
 		f.wg.Wait()
 		// at this point, no new IO can start
 		windows.Close(f.handle)
-		f.handle = 0
 	} else {
 		f.wgLock.Unlock()
 	}
@@ -238,10 +237,18 @@ func (f *file) SetWriteDeadline(deadline time.Time) error {
 }
 
 func (f *file) Flush() error {
+	// Keep the handle alive until the synchronous flush returns.
+	if _, err := f.prepareIo(); err != nil {
+		return err
+	}
+	defer f.wg.Done()
 	return windows.FlushFileBuffers(f.handle)
 }
 
 func (f *file) Fd() uintptr {
+	if f.closing.Load() {
+		return 0
+	}
 	return uintptr(f.handle)
 }
 

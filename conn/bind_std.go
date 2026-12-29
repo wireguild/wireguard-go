@@ -137,19 +137,11 @@ func (e *StdNetEndpoint) DstToString() string {
 func listenNet(lc *net.ListenConfig, network string, port int) (*net.UDPConn, int, error) {
 	conn, err := lc.ListenPacket(context.Background(), network, ":"+strconv.Itoa(port))
 	if err != nil {
-		return nil, 0, err
+		return nil, port, err
 	}
 
-	// Retrieve port.
-	laddr := conn.LocalAddr()
-	uaddr, err := net.ResolveUDPAddr(
-		laddr.Network(),
-		laddr.String(),
-	)
-	if err != nil {
-		return nil, 0, err
-	}
-	return conn.(*net.UDPConn), uaddr.Port, nil
+	udp := conn.(*net.UDPConn)
+	return udp, udp.LocalAddr().(*net.UDPAddr).Port, nil
 }
 
 func (s *StdNetBind) Open(uport uint16) ([]ReceiveFunc, uint16, error) {
@@ -192,13 +184,15 @@ again:
 
 	// Listen on the same port as we're using for ipv4.
 	v6conn, port, err = listenNet(lc, "udp6", port)
-	if uport == 0 && errors.Is(err, syscall.EADDRINUSE) && tries < 100 {
+	if v4conn != nil && uport == 0 && errors.Is(err, syscall.EADDRINUSE) && tries < 100 {
 		v4conn.Close()
 		tries++
 		goto again
 	}
 	if err != nil && !errors.Is(err, syscall.EAFNOSUPPORT) {
-		v4conn.Close()
+		if v4conn != nil {
+			v4conn.Close()
+		}
 		return nil, 0, err
 	}
 	var fns []ReceiveFunc
@@ -314,7 +308,7 @@ func (s *StdNetBind) receiveIP(
 	// Endpoints can outlive the batch through roaming. Allocate in small
 	// groups so retaining a single endpoint cannot pin an entire batch.
 	var endpoints []StdNetEndpoint
-	for i := 0; i < numMsgs; i++ {
+	for i := range numMsgs {
 		msg := &(*msgs)[i]
 		sizes[i] = msg.N
 		if sizes[i] == 0 {

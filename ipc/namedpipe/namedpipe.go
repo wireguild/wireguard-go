@@ -14,7 +14,7 @@ import (
 	"net"
 	"os"
 	"runtime"
-	"sync/atomic"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -28,8 +28,9 @@ type pipe struct {
 
 type messageBytePipe struct {
 	pipe
-	writeClosed atomic.Bool
-	readEOF     bool
+	readMu, writeMu sync.Mutex
+	writeClosed     bool
+	readEOF         bool
 }
 
 type pipeAddress string
@@ -50,26 +51,26 @@ func (f *pipe) SetDeadline(t time.Time) error {
 
 // CloseWrite closes the write side of a message pipe in byte mode.
 func (f *messageBytePipe) CloseWrite() error {
-	if !f.writeClosed.CompareAndSwap(false, true) {
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	if f.writeClosed {
 		return io.ErrClosedPipe
 	}
 	err := f.file.Flush()
 	if err != nil {
-		f.writeClosed.Store(false)
 		return err
 	}
 	_, err = f.file.Write(nil)
-	if err != nil {
-		f.writeClosed.Store(false)
-		return err
-	}
-	return nil
+	f.writeClosed = err == nil
+	return err
 }
 
 // Write writes bytes to a message pipe in byte mode. Zero-byte writes are ignored, since
 // they are used to implement CloseWrite.
 func (f *messageBytePipe) Write(b []byte) (int, error) {
-	if f.writeClosed.Load() {
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	if f.writeClosed {
 		return 0, io.ErrClosedPipe
 	}
 	if len(b) == 0 {
@@ -81,6 +82,9 @@ func (f *messageBytePipe) Write(b []byte) (int, error) {
 // Read reads bytes from a message pipe in byte mode. A read of a zero-byte message on a message
 // mode pipe will return io.EOF, as will all subsequent reads.
 func (f *messageBytePipe) Read(b []byte) (int, error) {
+	// Only one read may consume the zero-length EOF message.
+	f.readMu.Lock()
+	defer f.readMu.Unlock()
 	if f.readEOF {
 		return 0, io.EOF
 	}
@@ -102,7 +106,7 @@ func (f *messageBytePipe) Read(b []byte) (int, error) {
 }
 
 func (f *pipe) Handle() windows.Handle {
-	return f.handle
+	return windows.Handle(f.Fd())
 }
 
 func (s pipeAddress) Network() string {
@@ -150,8 +154,8 @@ func (config *DialConfig) DialTimeout(path string, timeout time.Duration) (net.C
 	if timeout == 0 {
 		timeout = time.Second * 2
 	}
-	absTimeout := time.Now().Add(timeout)
-	ctx, _ := context.WithDeadline(context.Background(), absTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 	conn, err := config.DialContext(ctx, path)
 	if err == context.DeadlineExceeded {
 		return nil, os.ErrDeadlineExceeded
@@ -343,10 +347,10 @@ func (l *pipeListener) makeConnectedServerPipe() (*file, error) {
 		// Abort the connect request by closing the handle.
 		p.Close()
 		p = nil
-		err = <-ch
-		if err == nil || err == os.ErrClosed {
-			err = net.ErrClosed
-		}
+		<-ch
+		// Close was consumed here, so listenerRoutine must stop even if
+		// the connection attempt completed with a different error.
+		err = net.ErrClosed
 	}
 	return p, err
 }

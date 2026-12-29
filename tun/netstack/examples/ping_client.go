@@ -31,11 +31,14 @@ func main() {
 		log.Panic(err)
 	}
 	dev := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelVerbose, ""))
-	dev.IpcSet(`private_key=a8dac1d8a70a751f0f699fb14ba1cff7b79cf4fbd8f09f44c6e6a90d0369604f
+	defer dev.Close()
+	if err := dev.IpcSet(`private_key=a8dac1d8a70a751f0f699fb14ba1cff7b79cf4fbd8f09f44c6e6a90d0369604f
 public_key=25123c5dcd3328ff645e4f2a3fce0d754400d3887a0cb7c56f0267e20fbf3c5b
 endpoint=163.172.161.0:12912
 allowed_ip=0.0.0.0/0
-`)
+`); err != nil {
+		log.Panic(err)
+	}
 	err = dev.Up()
 	if err != nil {
 		log.Panic(err)
@@ -45,12 +48,18 @@ allowed_ip=0.0.0.0/0
 	if err != nil {
 		log.Panic(err)
 	}
+	defer socket.Close()
 	requestPing := icmp.Echo{
 		Seq:  rand.Intn(1 << 16),
 		Data: []byte("gopher burrow"),
 	}
-	icmpBytes, _ := (&icmp.Message{Type: ipv4.ICMPTypeEcho, Code: 0, Body: &requestPing}).Marshal(nil)
-	socket.SetReadDeadline(time.Now().Add(time.Second * 10))
+	icmpBytes, err := (&icmp.Message{Type: ipv4.ICMPTypeEcho, Code: 0, Body: &requestPing}).Marshal(nil)
+	if err != nil {
+		log.Panic(err)
+	}
+	if err := socket.SetReadDeadline(time.Now().Add(time.Second * 10)); err != nil {
+		log.Panic(err)
+	}
 	start := time.Now()
 	_, err = socket.Write(icmpBytes)
 	if err != nil {

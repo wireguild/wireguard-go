@@ -3,9 +3,13 @@ package conn
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -149,7 +153,7 @@ func Test_coalesceMessages(t *testing.T) {
 			if got != len(tt.wantLens) {
 				t.Fatalf("got len %d want: %d", got, len(tt.wantLens))
 			}
-			for i := 0; i < got; i++ {
+			for i := range got {
 				if msgs[i].Addr != addr {
 					t.Errorf("msgs[%d].Addr != passed addr", i)
 				}
@@ -358,5 +362,35 @@ func TestSendBatchNoProgress(t *testing.T) {
 	w := new(shortBatchWriter)
 	if err := sendBatch(w, make([]ipv6.Message, 2)); err != io.ErrNoProgress || w.calls != 2 {
 		t.Fatalf("got %d writes and error %v", w.calls, err)
+	}
+}
+
+func TestStdNetBindSingleFamilyPort(t *testing.T) {
+	for _, network := range []string{"udp4", "udp6"} {
+		t.Run(network, func(t *testing.T) {
+			probe, err := net.ListenPacket(network, ":0")
+			if err != nil {
+				t.Skip(err)
+			}
+			port := uint16(probe.LocalAddr().(*net.UDPAddr).Port)
+			probe.Close()
+			old := controlFns
+			defer func() { controlFns = old }()
+			controlFns = []controlFn{func(family, address string, _ syscall.RawConn) error {
+				if family != network {
+					return syscall.EAFNOSUPPORT
+				}
+				if !strings.HasSuffix(address, ":"+strconv.Itoa(int(port))) {
+					return fmt.Errorf("unexpected listen address %s", address)
+				}
+				return nil
+			}}
+			b := NewStdNetBind()
+			defer b.Close()
+			_, got, err := b.Open(port)
+			if err != nil || got != port {
+				t.Fatalf("Open(%d) returned %d, %v", port, got, err)
+			}
+		})
 	}
 }

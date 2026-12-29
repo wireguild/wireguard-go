@@ -29,13 +29,19 @@ func main() {
 		log.Panic(err)
 	}
 	dev := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelVerbose, ""))
-	dev.IpcSet(`private_key=003ed5d73b55806c30de3f8a7bdab38af13539220533055e635690b8b87ad641
+	defer dev.Close()
+	// Finish the initial link-up before binding the fixed port.
+	if err := dev.Up(); err != nil {
+		log.Panic(err)
+	}
+	if err := dev.IpcSet(`private_key=003ed5d73b55806c30de3f8a7bdab38af13539220533055e635690b8b87ad641
 listen_port=58120
 public_key=f928d4f6c1b86c12f2562c10b07c555c5c57fd00f59e90c8d8d88767271cbf7c
 allowed_ip=192.168.4.28/32
 persistent_keepalive_interval=25
-`)
-	dev.Up()
+`); err != nil {
+		log.Panic(err)
+	}
 	listener, err := tnet.ListenTCP(&net.TCPAddr{Port: 80})
 	if err != nil {
 		log.Panicln(err)

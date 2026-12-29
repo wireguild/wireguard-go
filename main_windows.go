@@ -91,7 +91,7 @@ func main() {
 		os.Exit(ExitSetupFailed)
 	}
 
-	errs := make(chan error)
+	errs := make(chan error, 1)
 	term := make(chan os.Signal, 1)
 
 	go func() {
@@ -108,9 +108,7 @@ func main() {
 
 	// wait for program to terminate
 
-	signal.Notify(term, os.Interrupt)
-	signal.Notify(term, os.Kill)
-	signal.Notify(term, windows.SIGTERM)
+	signal.Notify(term, os.Interrupt, windows.SIGTERM)
 
 	select {
 	case <-term:

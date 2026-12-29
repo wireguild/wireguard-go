@@ -245,10 +245,11 @@ func main() {
 
 	logger.Verbosef("Device started")
 
-	errs := make(chan error)
+	errs := make(chan error, 1)
 	term := make(chan os.Signal, 1)
 
 	uapi, err := ipc.UAPIListen(interfaceName, fileUAPI)
+	fileUAPI.Close()
 	if err != nil {
 		logger.Errorf("Failed to listen on uapi socket: %v", err)
 		os.Exit(ExitSetupFailed)

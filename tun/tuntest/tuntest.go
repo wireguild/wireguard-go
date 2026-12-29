@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"sync"
 
 	"github.com/wireguild/wireguard-go/tun"
 )
@@ -84,9 +85,11 @@ type ChannelTUN struct {
 	Inbound  chan []byte // incoming packets, closed on TUN close
 	Outbound chan []byte // outbound packets, blocks forever on TUN close
 
-	closed chan struct{}
-	events chan tun.Event
-	tun    chTun
+	closeOnce sync.Once
+	writers   sync.RWMutex
+	closed    chan struct{}
+	events    chan tun.Event
+	tun       chTun
 }
 
 func NewChannelTUN() *ChannelTUN {
@@ -125,9 +128,15 @@ func (t *chTun) Read(packets [][]byte, sizes []int, offset int) (int, error) {
 // Write is called by the wireguard device to deliver a packet for routing.
 func (t *chTun) Write(packets [][]byte, offset int) (int, error) {
 	if offset == -1 {
-		close(t.c.closed)
-		close(t.c.events)
+		t.Close()
 		return 0, io.EOF
+	}
+	t.c.writers.RLock()
+	defer t.c.writers.RUnlock()
+	select {
+	case <-t.c.closed:
+		return 0, os.ErrClosed
+	default:
 	}
 	for i, data := range packets {
 		msg := make([]byte, len(data)-offset)
@@ -151,6 +160,13 @@ func (t *chTun) MTU() (int, error)        { return DefaultMTU, nil }
 func (t *chTun) Name() (string, error)    { return "loopbackTun1", nil }
 func (t *chTun) Events() <-chan tun.Event { return t.c.events }
 func (t *chTun) Close() error {
-	t.Write(nil, -1)
+	t.c.closeOnce.Do(func() {
+		close(t.c.closed)
+		close(t.c.events)
+		// Wake blocked writers before waiting for them to leave the select.
+		t.c.writers.Lock()
+		close(t.c.Inbound)
+		t.c.writers.Unlock()
+	})
 	return nil
 }

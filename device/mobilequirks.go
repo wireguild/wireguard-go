@@ -5,9 +5,10 @@
 
 package device
 
-// DisableSomeRoamingForBrokenMobileSemantics should ideally be called before peers are created,
-// though it will try to deal with it, and race maybe, if called after.
+// DisableSomeRoamingForBrokenMobileSemantics should ideally be called before peers are created.
 func (device *Device) DisableSomeRoamingForBrokenMobileSemantics() {
+	device.ipcMutex.Lock()
+	defer device.ipcMutex.Unlock()
 	device.net.brokenRoaming = true
 	device.peers.RLock()
 	for _, peer := range device.peers.keyMap {

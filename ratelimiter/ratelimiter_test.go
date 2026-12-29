@@ -7,6 +7,8 @@ package ratelimiter
 
 import (
 	"net/netip"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -32,7 +34,7 @@ func TestRatelimiter(t *testing.T) {
 		)
 	}
 
-	for i := 0; i < packetsBurstable; i++ {
+	for range packetsBurstable {
 		add(result{
 			allowed: true,
 			text:    "initial burst",
@@ -100,7 +102,9 @@ func TestRatelimiter(t *testing.T) {
 		rate.timeNow = time.Now
 	}()
 	timeSleep := func(d time.Duration) {
-		now = now.Add(d + 1)
+		rate.mu.Lock()
+		now = now.Add(d)
+		rate.mu.Unlock()
 		rate.cleanup()
 	}
 
@@ -115,5 +119,38 @@ func TestRatelimiter(t *testing.T) {
 				t.Fatalf("%d: %s: rate.Allow(%q)=%v, want %v", i, res.text, ip, allowed, res.allowed)
 			}
 		}
+	}
+}
+
+func TestReinitializeAfterClose(t *testing.T) {
+	var rate Ratelimiter
+	rate.Init()
+	rate.Close()
+	rate.Init()
+	defer rate.Close()
+	if !rate.Allow(netip.IPv4Unspecified()) {
+		t.Fatal("first packet after restart rejected")
+	}
+}
+
+func TestConcurrentFirstBurst(t *testing.T) {
+	rate := Ratelimiter{timeNow: func() time.Time { return time.Unix(1, 0) }}
+	rate.Init()
+	defer rate.Close()
+	var wg sync.WaitGroup
+	var allowed atomic.Int32
+	start := make(chan struct{})
+	for range 64 {
+		wg.Go(func() {
+			<-start
+			if rate.Allow(netip.IPv4Unspecified()) {
+				allowed.Add(1)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	if got := allowed.Load(); got != packetsBurstable {
+		t.Fatalf("allowed %d packets, want %d", got, packetsBurstable)
 	}
 }

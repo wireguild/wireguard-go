@@ -6,124 +6,38 @@
 package ipc
 
 import (
-	"net"
 	"os"
 
 	"github.com/wireguild/wireguard-go/rwcancel"
 	"golang.org/x/sys/unix"
 )
 
-type UAPIListener struct {
-	listener        net.Listener // unix socket listener
-	connNew         chan net.Conn
-	connErr         chan error
-	inotifyFd       int
-	inotifyRWCancel *rwcancel.RWCancel
-}
-
-func (l *UAPIListener) Accept() (net.Conn, error) {
-	for {
-		select {
-		case conn := <-l.connNew:
-			return conn, nil
-
-		case err := <-l.connErr:
-			return nil, err
-		}
-	}
-}
-
-func (l *UAPIListener) Close() error {
-	err1 := unix.Close(l.inotifyFd)
-	err2 := l.inotifyRWCancel.Cancel()
-	err3 := l.listener.Close()
-	if err1 != nil {
-		return err1
-	}
-	if err2 != nil {
-		return err2
-	}
-	return err3
-}
-
-func (l *UAPIListener) Addr() net.Addr {
-	return l.listener.Addr()
-}
-
-func UAPIListen(name string, file *os.File) (net.Listener, error) {
-	// wrap file in listener
-
-	listener, err := net.FileListener(file)
+func watchSocket(path string) (watch func() error, cancel func() error, err error) {
+	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-
-	if unixListener, ok := listener.(*net.UnixListener); ok {
-		unixListener.SetUnlinkOnClose(true)
+	if _, err := unix.InotifyAddWatch(fd, path, unix.IN_ATTRIB|unix.IN_DELETE_SELF); err != nil {
+		unix.Close(fd)
+		return nil, nil, err
 	}
-
-	uapi := &UAPIListener{
-		listener: listener,
-		connNew:  make(chan net.Conn, 1),
-		connErr:  make(chan error, 1),
-	}
-
-	// watch for deletion of socket
-
-	socketPath := sockPath(name)
-
-	uapi.inotifyFd, err = unix.InotifyInit()
+	rw, err := rwcancel.NewRWCancel(fd)
 	if err != nil {
-		return nil, err
+		unix.Close(fd)
+		return nil, nil, err
 	}
-
-	_, err = unix.InotifyAddWatch(
-		uapi.inotifyFd,
-		socketPath,
-		unix.IN_ATTRIB|
-			unix.IN_DELETE|
-			unix.IN_DELETE_SELF,
-	)
-
-	if err != nil {
-		return nil, err
-	}
-
-	uapi.inotifyRWCancel, err = rwcancel.NewRWCancel(uapi.inotifyFd)
-	if err != nil {
-		unix.Close(uapi.inotifyFd)
-		return nil, err
-	}
-
-	go func(l *UAPIListener) {
-		var buf [0]byte
+	watch = func() error {
+		defer unix.Close(fd)
+		defer rw.Close()
+		var buf [4096]byte
 		for {
-			defer uapi.inotifyRWCancel.Close()
-			// start with lstat to avoid race condition
-			if _, err := os.Lstat(socketPath); os.IsNotExist(err) {
-				l.connErr <- err
-				return
+			if _, err := os.Lstat(path); err != nil {
+				return err
 			}
-			_, err := uapi.inotifyRWCancel.Read(buf[:])
-			if err != nil {
-				l.connErr <- err
-				return
+			if _, err := rw.Read(buf[:]); err != nil {
+				return err
 			}
 		}
-	}(uapi)
-
-	// watch for new connections
-
-	go func(l *UAPIListener) {
-		for {
-			conn, err := l.listener.Accept()
-			if err != nil {
-				l.connErr <- err
-				break
-			}
-			l.connNew <- conn
-		}
-	}(uapi)
-
-	return uapi, nil
+	}
+	return watch, rw.Cancel, nil
 }

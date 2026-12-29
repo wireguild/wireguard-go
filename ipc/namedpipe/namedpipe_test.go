@@ -37,32 +37,38 @@ func TestPingPong(t *testing.T) {
 		ping = 42
 		pong = 24
 	)
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	pipePath := randomPipePath()
 	listener, err := namedpipe.Listen(pipePath)
 	if err != nil {
 		t.Fatalf("unable to listen on pipe: %v", err)
 	}
 	defer listener.Close()
-	go func() {
+	wg.Go(func() {
 		incoming, err := listener.Accept()
 		if err != nil {
-			t.Fatalf("unable to accept pipe connection: %v", err)
+			t.Errorf("unable to accept pipe connection: %v", err)
+			return
 		}
 		defer incoming.Close()
 		var data [1]byte
 		_, err = incoming.Read(data[:])
 		if err != nil {
-			t.Fatalf("unable to read ping from pipe: %v", err)
+			t.Errorf("unable to read ping from pipe: %v", err)
+			return
 		}
 		if data[0] != ping {
-			t.Fatalf("expected ping, got %d", data[0])
+			t.Errorf("expected ping, got %d", data[0])
+			return
 		}
 		data[0] = pong
 		_, err = incoming.Write(data[:])
 		if err != nil {
-			t.Fatalf("unable to write pong to pipe: %v", err)
+			t.Errorf("unable to write pong to pipe: %v", err)
+			return
 		}
-	}()
+	})
 	client, err := namedpipe.DialTimeout(pipePath, time.Duration(0))
 	if err != nil {
 		t.Fatalf("unable to dial pipe: %v", err)
@@ -115,7 +121,8 @@ func TestDialContextListenerTimesOut(t *testing.T) {
 	}
 	defer l.Close()
 	d := 10 * time.Millisecond
-	ctx, _ := context.WithTimeout(context.Background(), d)
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
 	pipe, err := namedpipe.DialContext(ctx, pipePath)
 	if err == nil {
 		pipe.Close()
@@ -183,7 +190,7 @@ func getConnection(cfg *namedpipe.ListenConfig) (client, server net.Conn, err er
 		c   net.Conn
 		err error
 	}
-	ch := make(chan response)
+	ch := make(chan response, 1)
 	go func() {
 		c, err := l.Accept()
 		ch <- response{c, err}
@@ -394,35 +401,17 @@ func TestDialTimesOutByDefault(t *testing.T) {
 }
 
 func TestTimeoutPendingRead(t *testing.T) {
-	pipePath := randomPipePath()
-	l, err := namedpipe.Listen(pipePath)
+	client, server, err := getConnection(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
-
-	serverDone := make(chan struct{})
-
-	go func() {
-		s, err := l.Accept()
-		if err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(1 * time.Second)
-		s.Close()
-		close(serverDone)
-	}()
-
-	client, err := namedpipe.DialTimeout(pipePath, time.Duration(0))
-	if err != nil {
-		t.Fatal(err)
-	}
+	defer server.Close()
 	defer client.Close()
 
-	clientErr := make(chan error)
+	clientErr := make(chan error, 1)
 	go func() {
 		buf := make([]byte, 10)
-		_, err = client.Read(buf)
+		_, err := client.Read(buf)
 		clientErr <- err
 	}()
 
@@ -436,40 +425,20 @@ func TestTimeoutPendingRead(t *testing.T) {
 		}
 	case <-time.After(100 * time.Millisecond):
 		t.Fatalf("timed out while waiting for read to cancel")
-		<-clientErr
 	}
-	<-serverDone
 }
 
 func TestTimeoutPendingWrite(t *testing.T) {
-	pipePath := randomPipePath()
-	l, err := namedpipe.Listen(pipePath)
+	client, server, err := getConnection(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
-
-	serverDone := make(chan struct{})
-
-	go func() {
-		s, err := l.Accept()
-		if err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(1 * time.Second)
-		s.Close()
-		close(serverDone)
-	}()
-
-	client, err := namedpipe.DialTimeout(pipePath, time.Duration(0))
-	if err != nil {
-		t.Fatal(err)
-	}
+	defer server.Close()
 	defer client.Close()
 
-	clientErr := make(chan error)
+	clientErr := make(chan error, 1)
 	go func() {
-		_, err = client.Write([]byte("this should timeout"))
+		_, err := client.Write([]byte("this should timeout"))
 		clientErr <- err
 	}()
 
@@ -483,9 +452,7 @@ func TestTimeoutPendingWrite(t *testing.T) {
 		}
 	case <-time.After(100 * time.Millisecond):
 		t.Fatalf("timed out while waiting for write to cancel")
-		<-clientErr
 	}
-	<-serverDone
 }
 
 type CloseWriter interface {
@@ -493,6 +460,8 @@ type CloseWriter interface {
 }
 
 func TestEchoWithMessaging(t *testing.T) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	pipePath := randomPipePath()
 	l, err := (&namedpipe.ListenConfig{
 		MessageMode:      true,  // Use message mode so that CloseWrite() is supported
@@ -504,42 +473,42 @@ func TestEchoWithMessaging(t *testing.T) {
 	}
 	defer l.Close()
 
-	listenerDone := make(chan bool)
-	clientDone := make(chan bool)
-	go func() {
+	wg.Go(func() {
 		// server echo
 		conn, err := l.Accept()
 		if err != nil {
-			t.Fatal(err)
+			t.Error(err)
+			return
 		}
 		defer conn.Close()
 
 		time.Sleep(500 * time.Millisecond) // make *sure* we don't begin to read before eof signal is sent
 		_, err = io.Copy(conn, conn)
 		if err != nil {
-			t.Fatal(err)
+			t.Error(err)
+			return
 		}
 		conn.(CloseWriter).CloseWrite()
-		close(listenerDone)
-	}()
+	})
 	client, err := namedpipe.DialTimeout(pipePath, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.Close()
 
-	go func() {
+	wg.Go(func() {
 		// client read back
 		bytes := make([]byte, 2)
 		n, e := client.Read(bytes)
 		if e != nil {
-			t.Fatal(e)
+			t.Error(e)
+			return
 		}
 		if n != 2 || bytes[0] != 0 || bytes[1] != 1 {
-			t.Fatalf("expected 2 bytes, got %v", n)
+			t.Errorf("expected 2 bytes, got %v", n)
+			return
 		}
-		close(clientDone)
-	}()
+	})
 
 	payload := make([]byte, 2)
 	payload[0] = 0
@@ -553,18 +522,19 @@ func TestEchoWithMessaging(t *testing.T) {
 		t.Fatalf("expected 2 bytes, got %v", n)
 	}
 	client.(CloseWriter).CloseWrite()
-	<-listenerDone
-	<-clientDone
+	wg.Wait()
 }
 
 func TestConnectRace(t *testing.T) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	pipePath := randomPipePath()
 	l, err := namedpipe.Listen(pipePath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer l.Close()
-	go func() {
+	wg.Go(func() {
 		for {
 			s, err := l.Accept()
 			if err == net.ErrClosed {
@@ -572,11 +542,12 @@ func TestConnectRace(t *testing.T) {
 			}
 
 			if err != nil {
-				t.Fatal(err)
+				t.Error(err)
+				return
 			}
 			s.Close()
 		}
-	}()
+	})
 
 	for i := 0; i < 1000; i++ {
 		c, err := namedpipe.DialTimeout(pipePath, time.Duration(0))
@@ -602,19 +573,19 @@ func TestMessageReadMode(t *testing.T) {
 
 	msg := ([]byte)("hello world")
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		s, err := l.Accept()
 		if err != nil {
-			t.Fatal(err)
+			t.Error(err)
+			return
 		}
+		defer s.Close()
 		_, err = s.Write(msg)
 		if err != nil {
-			t.Fatal(err)
+			t.Error(err)
+			return
 		}
-		s.Close()
-	}()
+	})
 
 	c, err := namedpipe.DialTimeout(pipePath, time.Duration(0))
 	if err != nil {
@@ -670,5 +641,32 @@ func TestListenConnectRace(t *testing.T) {
 			s.Close()
 		}
 		wg.Wait()
+	}
+}
+
+func TestConcurrentReadAfterCloseWrite(t *testing.T) {
+	client, server, err := getConnection(&namedpipe.ListenConfig{MessageMode: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	defer server.Close()
+	if err := server.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := server.Read(make([]byte, 1))
+			results <- err
+		}()
+	}
+	if err := client.(CloseWriter).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := <-results; err != io.EOF {
+			t.Fatalf("expected EOF, got %v", err)
+		}
 	}
 }

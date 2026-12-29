@@ -20,12 +20,13 @@ import (
 const utunControlName = "com.apple.net.utun_control"
 
 type NativeTun struct {
-	name        string
-	tunFile     *os.File
-	events      chan Event
-	errors      chan error
-	routeSocket int
-	closeOnce   sync.Once
+	name                    string
+	tunFile                 *os.File
+	events                  chan Event
+	errors                  chan error
+	routeSocket             int
+	statusListenersShutdown chan struct{}
+	closeOnce               sync.Once
 }
 
 func (tun *NativeTun) routineRouteListener(tunIfindex int) {
@@ -39,7 +40,15 @@ func (tun *NativeTun) routineRouteListener(tunIfindex int) {
 	data := make([]byte, os.Getpagesize())
 	for {
 	retry:
+		select {
+		case <-tun.statusListenersShutdown:
+			return
+		default:
+		}
 		n, err := unix.Read(tun.routeSocket, data)
+		if n == 0 && err == nil {
+			return
+		}
 		if err != nil {
 			if errno, ok := err.(unix.Errno); ok && errno == unix.EINTR {
 				goto retry
@@ -65,10 +74,14 @@ func (tun *NativeTun) routineRouteListener(tunIfindex int) {
 		// Up / Down event
 		up := (flags & syscall.IFF_UP) != 0
 		if up != statusUp && up {
-			tun.events <- EventUp
+			if !tun.sendEvent(EventUp) {
+				return
+			}
 		}
 		if up != statusUp && !up {
-			tun.events <- EventDown
+			if !tun.sendEvent(EventDown) {
+				return
+			}
 		}
 		statusUp = up
 
@@ -76,7 +89,9 @@ func (tun *NativeTun) routineRouteListener(tunIfindex int) {
 
 		// MTU changes
 		if mtu != statusMTU {
-			tun.events <- EventMTUUpdate
+			if !tun.sendEvent(EventMTUUpdate) {
+				return
+			}
 		}
 		statusMTU = mtu
 	}
@@ -134,9 +149,10 @@ func CreateTUN(name string, mtu int) (Device, error) {
 
 func CreateTUNFromFile(file *os.File, mtu int) (Device, error) {
 	tun := &NativeTun{
-		tunFile: file,
-		events:  make(chan Event, 10),
-		errors:  make(chan error, 5),
+		tunFile:                 file,
+		events:                  make(chan Event, 10),
+		statusListenersShutdown: make(chan struct{}),
+		errors:                  make(chan error, 5),
 	}
 
 	name, err := tun.Name()
@@ -209,6 +225,9 @@ func (tun *NativeTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) 
 	case err := <-tun.errors:
 		return 0, err
 	default:
+		if len(bufs) == 0 || len(sizes) == 0 || offset < 4 || offset >= len(bufs[0]) {
+			return 0, io.ErrShortBuffer
+		}
 		buf := bufs[0][offset-4:]
 		n, err := tun.tunFile.Read(buf[:])
 		if n < 4 {
@@ -224,6 +243,9 @@ func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
 		return 0, io.ErrShortBuffer
 	}
 	for i, buf := range bufs {
+		if offset >= len(buf) {
+			return i, io.ErrShortBuffer
+		}
 		buf = buf[offset-4:]
 		buf[0] = 0x00
 		buf[1] = 0x00
@@ -246,6 +268,9 @@ func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
 func (tun *NativeTun) Close() error {
 	var err1, err2 error
 	tun.closeOnce.Do(func() {
+		if tun.statusListenersShutdown != nil {
+			close(tun.statusListenersShutdown)
+		}
 		err1 = tun.tunFile.Close()
 		if tun.routeSocket != -1 {
 			unix.Shutdown(tun.routeSocket, unix.SHUT_RDWR)

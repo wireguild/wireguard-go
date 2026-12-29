@@ -433,6 +433,7 @@ func closeBindLocked(device *Device) error {
 	netc := &device.net
 	if netc.netlinkCancel != nil {
 		netc.netlinkCancel.Cancel()
+		netc.netlinkCancel = nil
 	}
 	if netc.bind != nil {
 		err = netc.bind.Close()
@@ -457,12 +458,13 @@ func (device *Device) BindSetMark(mark uint32) error {
 	}
 
 	// update fwmark on existing bind
-	device.net.fwmark = mark
 	if device.isUp() && device.net.bind != nil {
 		if err := device.net.bind.SetMark(mark); err != nil {
 			return err
 		}
 	}
+
+	device.net.fwmark = mark
 
 	// clear cached source addresses
 	device.peers.RLock()
@@ -538,6 +540,8 @@ func (device *Device) bindUpdateLocked() error {
 	if netc.fwmark != 0 {
 		err = netc.bind.SetMark(netc.fwmark)
 		if err != nil {
+			closeBindLocked(device)
+			netc.port = 0
 			return err
 		}
 	}

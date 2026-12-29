@@ -39,6 +39,8 @@ func (rate *Ratelimiter) Close() {
 
 	if rate.stopReset != nil {
 		close(rate.stopReset)
+		rate.stopReset = nil
+		rate.table = nil
 	}
 }
 
@@ -55,7 +57,7 @@ func (rate *Ratelimiter) Init() {
 		close(rate.stopReset)
 	}
 
-	rate.stopReset = make(chan struct{})
+	rate.stopReset = make(chan struct{}, 1)
 	rate.table = make(map[netip.Addr]*RatelimiterEntry)
 
 	stopReset := rate.stopReset // store in case Init is called again.
@@ -103,18 +105,26 @@ func (rate *Ratelimiter) Allow(ip netip.Addr) bool {
 	entry = rate.table[ip]
 	rate.mu.RUnlock()
 
-	// make new entry if not found
 	if entry == nil {
-		entry = new(RatelimiterEntry)
-		entry.tokens = maxTokens - packetCost
-		entry.lastTime = rate.timeNow()
 		rate.mu.Lock()
-		rate.table[ip] = entry
-		if len(rate.table) == 1 {
-			rate.stopReset <- struct{}{}
+		// Another caller may have inserted this address since the lookup.
+		entry = rate.table[ip]
+		if entry == nil {
+			if rate.stopReset == nil {
+				rate.mu.Unlock()
+				return false
+			}
+			rate.table[ip] = &RatelimiterEntry{tokens: maxTokens - packetCost, lastTime: rate.timeNow()}
+			if len(rate.table) == 1 {
+				select {
+				case rate.stopReset <- struct{}{}:
+				default:
+				}
+			}
+			rate.mu.Unlock()
+			return true
 		}
 		rate.mu.Unlock()
-		return true
 	}
 
 	// add tokens to entry
@@ -127,7 +137,7 @@ func (rate *Ratelimiter) Allow(ip netip.Addr) bool {
 	}
 
 	// subtract cost of packet
-	if entry.tokens > packetCost {
+	if entry.tokens >= packetCost {
 		entry.tokens -= packetCost
 		entry.mu.Unlock()
 		return true

@@ -137,7 +137,11 @@ func (device *Device) IpcGetOperation(w io.Writer) error {
 
 // IpcSetOperation implements the WireGuard configuration protocol "set" operation.
 // See https://www.wireguard.com/xplatform/#configuration-protocol for details.
-func (device *Device) IpcSetOperation(r io.Reader) (err error) {
+func (device *Device) IpcSetOperation(r io.Reader) error {
+	return device.ipcSetOperation(bufio.NewScanner(r))
+}
+
+func (device *Device) ipcSetOperation(scanner *bufio.Scanner) (err error) {
 	device.ipcMutex.Lock()
 	defer device.ipcMutex.Unlock()
 
@@ -147,10 +151,9 @@ func (device *Device) IpcSetOperation(r io.Reader) (err error) {
 		}
 	}()
 
-	peer := new(ipcSetPeer)
+	var peer ipcSetPeer
 	deviceConfig := true
 
-	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" {
@@ -169,7 +172,8 @@ func (device *Device) IpcSetOperation(r io.Reader) (err error) {
 			}
 			peer.handlePostConfig()
 			// Load/create the peer we are now configuring.
-			err := device.handlePublicKeyLine(peer, value)
+			peer = ipcSetPeer{}
+			err := device.handlePublicKeyLine(&peer, value)
 			if err != nil {
 				return err
 			}
@@ -180,7 +184,7 @@ func (device *Device) IpcSetOperation(r io.Reader) (err error) {
 		if deviceConfig {
 			err = device.handleDeviceLine(key, value)
 		} else {
-			err = device.handlePeerLine(peer, key, value)
+			err = device.handlePeerLine(&peer, key, value)
 		}
 		if err != nil {
 			return err
@@ -254,7 +258,9 @@ func (peer *ipcSetPeer) handlePostConfig() {
 		return
 	}
 	if peer.created {
+		peer.endpoint.Lock()
 		peer.endpoint.disableRoaming = peer.device.net.brokenRoaming && peer.endpoint.val != nil
+		peer.endpoint.Unlock()
 	}
 	if peer.device.isUp() {
 		peer.Start()
@@ -413,33 +419,24 @@ func (device *Device) IpcSet(uapiConf string) error {
 func (device *Device) IpcHandle(socket net.Conn) {
 	defer socket.Close()
 
-	buffered := func(s io.ReadWriter) *bufio.ReadWriter {
-		reader := bufio.NewReader(s)
-		writer := bufio.NewWriter(s)
-		return bufio.NewReadWriter(reader, writer)
-	}(socket)
-
-	for {
-		op, err := buffered.ReadString('\n')
-		if err != nil {
-			return
-		}
-
-		// handle operation
+	// Keep read-ahead bytes for subsequent operations on this connection.
+	scanner := bufio.NewScanner(socket)
+	buffered := bufio.NewWriter(socket)
+	for scanner.Scan() {
+		op := scanner.Text()
+		var err error
 		switch op {
-		case "set=1\n":
-			err = device.IpcSetOperation(buffered.Reader)
-		case "get=1\n":
-			var nextByte byte
-			nextByte, err = buffered.ReadByte()
-			if err != nil {
+		case "set=1":
+			err = device.ipcSetOperation(scanner)
+		case "get=1":
+			if !scanner.Scan() {
 				return
 			}
-			if nextByte != '\n' {
-				err = ipcErrorf(ipc.IpcErrorInvalid, "trailing character in UAPI get: %q", nextByte)
+			if scanner.Text() != "" {
+				err = ipcErrorf(ipc.IpcErrorInvalid, "expected blank line after UAPI get")
 				break
 			}
-			err = device.IpcGetOperation(buffered.Writer)
+			err = device.IpcGetOperation(buffered)
 		default:
 			device.log.Errorf("invalid UAPI operation: %v", op)
 			return
@@ -457,6 +454,14 @@ func (device *Device) IpcHandle(socket net.Conn) {
 		} else {
 			fmt.Fprintf(buffered, "errno=0\n\n")
 		}
-		buffered.Flush()
+		if buffered.Flush() != nil {
+			return
+		}
+		if err != nil {
+			// On a parse error the request may still have unread lines.
+			// Resume only after its blank terminator.
+			for scanner.Scan() && len(scanner.Bytes()) != 0 {
+			}
+		}
 	}
 }

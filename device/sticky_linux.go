@@ -50,13 +50,105 @@ func (device *Device) startRouteListener(bind conn.Bind) (*rwcancel.RWCancel, er
 func (device *Device) routineRouteListener(_ conn.Bind, netlinkSock int, netlinkCancel *rwcancel.RWCancel) {
 	type peerEndpointPtr struct {
 		peer     *Peer
-		endpoint *conn.Endpoint
+		endpoint *conn.StdNetEndpoint
 	}
 	var reqPeer map[uint32]peerEndpointPtr
 	var reqPeerLock sync.Mutex
 
 	defer netlinkCancel.Close()
 	defer unix.Close(netlinkSock)
+
+	// Serialize refreshes so a burst of route notifications cannot start
+	// competing writers or reuse sequence numbers for outstanding replies.
+	refresh := make(chan struct{}, 1)
+	var writer sync.WaitGroup
+	writer.Go(func() {
+		i := uint32(1)
+		for range refresh {
+			device.net.RLock()
+			mark := device.net.fwmark
+			device.net.RUnlock()
+			reqPeerLock.Lock()
+			reqPeer = make(map[uint32]peerEndpointPtr)
+			reqPeerLock.Unlock()
+			device.peers.RLock()
+
+			for _, peer := range device.peers.keyMap {
+				peer.endpoint.Lock()
+				if peer.endpoint.val == nil {
+					peer.endpoint.Unlock()
+					continue
+				}
+				nativeEP, _ := peer.endpoint.val.(*conn.StdNetEndpoint)
+				if nativeEP == nil {
+					peer.endpoint.Unlock()
+					continue
+				}
+				if nativeEP.DstIP().Is6() || nativeEP.SrcIfidx() == 0 {
+					peer.endpoint.Unlock()
+					continue
+				}
+				nlmsg := struct {
+					hdr     unix.NlMsghdr
+					msg     unix.RtMsg
+					dsthdr  unix.RtAttr
+					dst     [4]byte
+					srchdr  unix.RtAttr
+					src     [4]byte
+					markhdr unix.RtAttr
+					mark    uint32
+				}{
+					unix.NlMsghdr{
+						Type:  uint16(unix.RTM_GETROUTE),
+						Flags: unix.NLM_F_REQUEST,
+						Seq:   i,
+					},
+					unix.RtMsg{
+						Family:  unix.AF_INET,
+						Dst_len: 32,
+						Src_len: 32,
+					},
+					unix.RtAttr{
+						Len:  8,
+						Type: unix.RTA_DST,
+					},
+					nativeEP.DstIP().As4(),
+					unix.RtAttr{
+						Len:  8,
+						Type: unix.RTA_SRC,
+					},
+					nativeEP.SrcIP().As4(),
+					unix.RtAttr{
+						Len:  8,
+						Type: unix.RTA_MARK,
+					},
+					mark,
+				}
+				nlmsg.hdr.Len = uint32(unsafe.Sizeof(nlmsg))
+				reqPeerLock.Lock()
+				reqPeer[i] = peerEndpointPtr{
+					peer:     peer,
+					endpoint: nativeEP,
+				}
+				reqPeerLock.Unlock()
+				peer.endpoint.Unlock()
+				i++
+				if i == 0 {
+					i = 1
+				}
+				_, err := netlinkCancel.Write((*[unsafe.Sizeof(nlmsg)]byte)(unsafe.Pointer(&nlmsg))[:])
+				if err != nil {
+					break
+				}
+			}
+			device.peers.RUnlock()
+		}
+	})
+	defer func() {
+		close(refresh)
+		netlinkCancel.Cancel()
+		writer.Wait()
+	}()
 
 	for msg := make([]byte, 1<<16); ; {
 		var err error
@@ -78,18 +170,15 @@ func (device *Device) routineRouteListener(_ conn.Bind, netlinkSock int, netlink
 
 			hdr := *(*unix.NlMsghdr)(unsafe.Pointer(&remain[0]))
 
-			if uint(hdr.Len) > uint(len(remain)) {
+			if hdr.Len < unix.SizeofNlMsghdr || uint(hdr.Len) > uint(len(remain)) {
 				break
 			}
 
 			switch hdr.Type {
 			case unix.RTM_NEWROUTE, unix.RTM_DELROUTE:
-				if hdr.Seq <= MaxPeers && hdr.Seq > 0 {
-					if uint(len(remain)) < uint(hdr.Len) {
-						break
-					}
+				if hdr.Seq != 0 {
 					if hdr.Len > unix.SizeofNlMsghdr+unix.SizeofRtMsg {
-						attr := remain[unix.SizeofNlMsghdr+unix.SizeofRtMsg:]
+						attr := remain[unix.SizeofNlMsghdr+unix.SizeofRtMsg : hdr.Len]
 						for {
 							if uint(len(attr)) < uint(unix.SizeofRtAttr) {
 								break
@@ -111,95 +200,30 @@ func (device *Device) routineRouteListener(_ conn.Bind, netlinkSock int, netlink
 									break
 								}
 								pePtr.peer.endpoint.Lock()
-								if &pePtr.peer.endpoint.val != pePtr.endpoint {
+								if pePtr.peer.endpoint.val != pePtr.endpoint {
 									pePtr.peer.endpoint.Unlock()
 									break
 								}
-								if uint32(pePtr.peer.endpoint.val.(*conn.StdNetEndpoint).SrcIfidx()) == ifidx {
+								if uint32(pePtr.endpoint.SrcIfidx()) == ifidx {
 									pePtr.peer.endpoint.Unlock()
 									break
 								}
 								pePtr.peer.endpoint.clearSrcOnTx = true
 								pePtr.peer.endpoint.Unlock()
 							}
-							attr = attr[attrhdr.Len:]
+							step := (int(attrhdr.Len) + 3) &^ 3
+							if step > len(attr) {
+								break
+							}
+							attr = attr[step:]
 						}
 					}
 					break
 				}
-				reqPeerLock.Lock()
-				reqPeer = make(map[uint32]peerEndpointPtr)
-				reqPeerLock.Unlock()
-				go func() {
-					device.peers.RLock()
-					i := uint32(1)
-					for _, peer := range device.peers.keyMap {
-						peer.endpoint.Lock()
-						if peer.endpoint.val == nil {
-							peer.endpoint.Unlock()
-							continue
-						}
-						nativeEP, _ := peer.endpoint.val.(*conn.StdNetEndpoint)
-						if nativeEP == nil {
-							peer.endpoint.Unlock()
-							continue
-						}
-						if nativeEP.DstIP().Is6() || nativeEP.SrcIfidx() == 0 {
-							peer.endpoint.Unlock()
-							break
-						}
-						nlmsg := struct {
-							hdr     unix.NlMsghdr
-							msg     unix.RtMsg
-							dsthdr  unix.RtAttr
-							dst     [4]byte
-							srchdr  unix.RtAttr
-							src     [4]byte
-							markhdr unix.RtAttr
-							mark    uint32
-						}{
-							unix.NlMsghdr{
-								Type:  uint16(unix.RTM_GETROUTE),
-								Flags: unix.NLM_F_REQUEST,
-								Seq:   i,
-							},
-							unix.RtMsg{
-								Family:  unix.AF_INET,
-								Dst_len: 32,
-								Src_len: 32,
-							},
-							unix.RtAttr{
-								Len:  8,
-								Type: unix.RTA_DST,
-							},
-							nativeEP.DstIP().As4(),
-							unix.RtAttr{
-								Len:  8,
-								Type: unix.RTA_SRC,
-							},
-							nativeEP.SrcIP().As4(),
-							unix.RtAttr{
-								Len:  8,
-								Type: unix.RTA_MARK,
-							},
-							device.net.fwmark,
-						}
-						nlmsg.hdr.Len = uint32(unsafe.Sizeof(nlmsg))
-						reqPeerLock.Lock()
-						reqPeer[i] = peerEndpointPtr{
-							peer:     peer,
-							endpoint: &peer.endpoint.val,
-						}
-						reqPeerLock.Unlock()
-						peer.endpoint.Unlock()
-						i++
-						_, err := netlinkCancel.Write((*[unsafe.Sizeof(nlmsg)]byte)(unsafe.Pointer(&nlmsg))[:])
-						if err != nil {
-							break
-						}
-					}
-					device.peers.RUnlock()
-				}()
+				select {
+				case refresh <- struct{}{}:
+				default:
+				}
 			}
 			remain = remain[hdr.Len:]
 		}

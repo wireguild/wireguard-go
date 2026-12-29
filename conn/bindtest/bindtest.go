@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sync"
 
 	"github.com/wireguild/wireguard-go/conn"
 )
@@ -18,7 +19,8 @@ import (
 type ChannelBind struct {
 	rx4, tx4         *chan []byte
 	rx6, tx6         *chan []byte
-	closeSignal      chan bool
+	mu               sync.Mutex
+	closeSignal      chan struct{}
 	source4, source6 ChannelEndpoint
 	target4, target6 ChannelEndpoint
 }
@@ -68,9 +70,14 @@ func (c ChannelEndpoint) DstIP() netip.Addr { return netip.AddrFrom4([4]byte{127
 func (c ChannelEndpoint) SrcIP() netip.Addr { return netip.Addr{} }
 
 func (c *ChannelBind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err error) {
-	c.closeSignal = make(chan bool)
-	fns = append(fns, c.makeReceiveFunc(*c.rx4))
-	fns = append(fns, c.makeReceiveFunc(*c.rx6))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closeSignal != nil {
+		return nil, 0, conn.ErrBindAlreadyOpen
+	}
+	c.closeSignal = make(chan struct{})
+	fns = append(fns, c.makeReceiveFunc(*c.rx4, c.target4))
+	fns = append(fns, c.makeReceiveFunc(*c.rx6, c.target6))
 	if rand.Uint32()&1 == 0 {
 		return fns, uint16(c.source4), nil
 	} else {
@@ -79,12 +86,11 @@ func (c *ChannelBind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint
 }
 
 func (c *ChannelBind) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.closeSignal != nil {
-		select {
-		case <-c.closeSignal:
-		default:
-			close(c.closeSignal)
-		}
+		close(c.closeSignal)
+		c.closeSignal = nil
 	}
 	return nil
 }
@@ -93,35 +99,47 @@ func (c *ChannelBind) BatchSize() int { return 1 }
 
 func (c *ChannelBind) SetMark(mark uint32) error { return nil }
 
-func (c *ChannelBind) makeReceiveFunc(ch chan []byte) conn.ReceiveFunc {
+func (c *ChannelBind) makeReceiveFunc(ch chan []byte, source ChannelEndpoint) conn.ReceiveFunc {
+	closed := c.closeSignal
 	return func(bufs [][]byte, sizes []int, eps []conn.Endpoint) (n int, err error) {
 		select {
-		case <-c.closeSignal:
+		case <-closed:
+			return 0, net.ErrClosed
+		default:
+		}
+		select {
+		case <-closed:
 			return 0, net.ErrClosed
 		case rx := <-ch:
 			copied := copy(bufs[0], rx)
 			sizes[0] = copied
-			eps[0] = c.target6
+			eps[0] = source
 			return 1, nil
 		}
 	}
 }
 
 func (c *ChannelBind) Send(bufs [][]byte, ep conn.Endpoint) error {
+	c.mu.Lock()
+	closed := c.closeSignal
+	c.mu.Unlock()
+	if closed == nil {
+		return net.ErrClosed
+	}
+	var tx chan []byte
+	switch ep {
+	case c.target4:
+		tx = *c.tx4
+	case c.target6:
+		tx = *c.tx6
+	default:
+		return os.ErrInvalid
+	}
 	for _, b := range bufs {
 		select {
-		case <-c.closeSignal:
+		case <-closed:
 			return net.ErrClosed
-		default:
-			bc := make([]byte, len(b))
-			copy(bc, b)
-			if ep.(ChannelEndpoint) == c.target4 {
-				*c.tx4 <- bc
-			} else if ep.(ChannelEndpoint) == c.target6 {
-				*c.tx6 <- bc
-			} else {
-				return os.ErrInvalid
-			}
+		case tx <- append([]byte(nil), b...):
 		}
 	}
 	return nil
