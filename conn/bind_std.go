@@ -89,7 +89,7 @@ type StdNetEndpoint struct {
 	// src is the current sticky source address and interface index, if
 	// supported. Typically this is a PKTINFO structure from/for control
 	// messages, see unix.PKTINFO for an example.
-	src []byte
+	src stickySource
 	ecn byte
 }
 
@@ -109,10 +109,7 @@ func (*StdNetBind) ParseEndpoint(s string) (Endpoint, error) {
 }
 
 func (e *StdNetEndpoint) ClearSrc() {
-	if e.src != nil {
-		// Truncate src, no need to reallocate.
-		e.src = e.src[:0]
-	}
+	e.src = stickySource{}
 }
 
 func (e *StdNetEndpoint) DstIP() netip.Addr {

@@ -9,6 +9,8 @@ package conn
 
 import "net/netip"
 
+type stickySource struct{}
+
 func (e *StdNetEndpoint) SrcIP() netip.Addr {
 	return netip.Addr{}
 }

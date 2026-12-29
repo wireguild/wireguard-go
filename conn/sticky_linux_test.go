@@ -50,7 +50,7 @@ func setSrc(ep *StdNetEndpoint, addr netip.Addr, ifidx int32) {
 		copy(buf[unix.CmsgLen(0):], unsafe.Slice((*byte)(unsafe.Pointer(&info)), unix.SizeofInet6Pktinfo))
 	}
 
-	ep.src = buf
+	getSrcFromControl(buf, ep)
 }
 
 func Test_setSrcControl(t *testing.T) {
@@ -263,4 +263,24 @@ func Test_listenConfig(t *testing.T) {
 			t.Logf("listenConfig() does not set IPV6_RECVPKTINFO on %s", runtime.GOOS)
 		}
 	})
+}
+
+func TestStickySourceOwnership(t *testing.T) {
+	for _, ip := range []string{"127.0.0.1", "::1"} {
+		addr := netip.MustParseAddr(ip)
+		var src, dst StdNetEndpoint
+		setSrc(&src, addr, 7)
+		control := make([]byte, stickyControlSize)
+		setSrcControl(&control, &src)
+		getSrcFromControl(control, &dst)
+		clear(control)
+		if dst.SrcIP() != addr || dst.SrcIfidx() != 7 {
+			t.Fatalf("source changed after reusing control for %s", ip)
+		}
+		dst.ClearSrc()
+		setSrcControl(&control, &dst)
+		if len(control) != 0 || dst.SrcIP().IsValid() || dst.SrcIfidx() != 0 {
+			t.Fatal("source not cleared")
+		}
+	}
 }
