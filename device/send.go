@@ -293,8 +293,7 @@ func (device *Device) RoutineReadFromTUN() {
 		for _, group := range elemsByPeer.groups {
 			peer, elemsForPeer := group.peer, group.container
 			if peer.isRunning.Load() {
-				peer.StagePackets(elemsForPeer)
-				peer.SendStagedPackets()
+				peer.sendOrStage(elemsForPeer)
 			} else {
 				for _, elem := range elemsForPeer.elems {
 					device.releaseOutboundElement(elem)
@@ -357,57 +356,75 @@ func (kp *Keypair) reserveNonces(size int) (first uint64, count int) {
 }
 
 func (peer *Peer) SendStagedPackets() {
+	peer.sendOrStage(nil)
+}
+
+// The single TUN reader can submit its batch directly when no older work
+// is staged. All producers use the same nonce reservation and queue order.
+func (peer *Peer) sendOrStage(direct *QueueOutboundElementsContainer) {
+	if direct != nil && (len(peer.queue.staged) != 0 || !peer.device.isUp()) {
+		peer.StagePackets(direct)
+		direct = nil
+	}
 top:
-	if len(peer.queue.staged) == 0 || !peer.device.isUp() {
+	if direct == nil && (len(peer.queue.staged) == 0 || !peer.device.isUp()) {
 		return
 	}
-
 	keypair := peer.keypairs.Current()
 	if keypair == nil || keypair.sendNonce.Load() >= RejectAfterMessages || time.Since(keypair.created) >= RejectAfterTime {
+		if direct != nil {
+			// Publish before rechecking in case a new key arrived concurrently.
+			peer.StagePackets(direct)
+			direct = nil
+			goto top
+		}
 		peer.SendHandshakeInitiation(false)
 		return
 	}
-
 	for {
+		elemsContainer := direct
+		direct = nil
+		if elemsContainer == nil {
+			select {
+			case elemsContainer = <-peer.queue.staged:
+			default:
+				return
+			}
+		}
 		var elemsContainerOOO *QueueOutboundElementsContainer
-		select {
-		case elemsContainer := <-peer.queue.staged:
-			first, count := keypair.reserveNonces(len(elemsContainer.elems))
-			for i, elem := range elemsContainer.elems[:count] {
-				elem.nonce = first + uint64(i)
-				elem.keypair = keypair
-			}
-			elemsContainer.Lock()
-			if count < len(elemsContainer.elems) {
-				elemsContainerOOO = peer.device.GetOutboundElementsContainer()
-				tail := elemsContainer.elems[count:]
-				elemsContainerOOO.elems = append(elemsContainerOOO.elems, tail...)
-				clear(tail)
-				elemsContainer.elems = elemsContainer.elems[:count]
-				peer.StagePackets(elemsContainerOOO) // XXX: Out of order, but we can't front-load go chans
-			}
+		first, count := keypair.reserveNonces(len(elemsContainer.elems))
+		for i, elem := range elemsContainer.elems[:count] {
+			elem.nonce = first + uint64(i)
+			elem.keypair = keypair
+		}
+		elemsContainer.Lock()
+		if count < len(elemsContainer.elems) {
+			elemsContainerOOO = peer.device.GetOutboundElementsContainer()
+			tail := elemsContainer.elems[count:]
+			elemsContainerOOO.elems = append(elemsContainerOOO.elems, tail...)
+			clear(tail)
+			elemsContainer.elems = elemsContainer.elems[:count]
+			peer.StagePackets(elemsContainerOOO) // XXX: Out of order, but we can't front-load go chans
+		}
 
-			if len(elemsContainer.elems) == 0 {
-				peer.device.PutOutboundElementsContainer(elemsContainer)
-				goto top
-			}
+		if len(elemsContainer.elems) == 0 {
+			peer.device.PutOutboundElementsContainer(elemsContainer)
+			goto top
+		}
 
-			// add to parallel and sequential queue
-			if peer.isRunning.Load() {
-				peer.queue.outbound.c <- elemsContainer
-				peer.device.queue.encryption.c <- elemsContainer
-			} else {
-				for _, elem := range elemsContainer.elems {
-					peer.device.releaseOutboundElement(elem)
-				}
-				peer.device.PutOutboundElementsContainer(elemsContainer)
+		// add to parallel and sequential queue
+		if peer.isRunning.Load() {
+			peer.queue.outbound.c <- elemsContainer
+			peer.device.queue.encryption.c <- elemsContainer
+		} else {
+			for _, elem := range elemsContainer.elems {
+				peer.device.releaseOutboundElement(elem)
 			}
+			peer.device.PutOutboundElementsContainer(elemsContainer)
+		}
 
-			if elemsContainerOOO != nil {
-				goto top
-			}
-		default:
-			return
+		if elemsContainerOOO != nil {
+			goto top
 		}
 	}
 }
