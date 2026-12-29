@@ -52,12 +52,15 @@ func TestTrafficClassGRO(t *testing.T) {
 	control := msgs[2].OOB[:0]
 	setTrafficClass(&control, true, 0xbb)
 	msgs[2].N, msgs[2].NN = 96, len(control)
-	n, err := splitCoalescedMessages(msgs, 2, func([]byte) (int, error) { return 32, nil })
+	msgs[2].Addr = &net.UDPAddr{IP: net.IPv6loopback}
+	eps := make([]Endpoint, len(msgs))
+	bind := NewStdNetBind().(*StdNetBind)
+	n, err := bind.splitCoalescedMessages(msgs[2:], messageBuffers(msgs), make([]int, len(msgs)), eps, 2, func([]byte) (int, error) { return 32, nil })
 	if err != nil || n != 3 {
 		t.Fatalf("GRO got %d messages, err %v", n, err)
 	}
-	for i, msg := range msgs {
-		if got := getTrafficClass(msg.OOB[:msg.NN]); got != 0xbb {
+	for i, ep := range eps {
+		if got := ep.(*StdNetEndpoint).ReceivedECN(); got != 3 {
 			t.Errorf("segment %d class %x", i, got)
 		}
 	}

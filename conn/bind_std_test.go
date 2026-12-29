@@ -134,6 +134,7 @@ func Test_splitCoalescedMessages(t *testing.T) {
 		msg := ipv6.Message{
 			Buffers: [][]byte{make([]byte, 1<<16-1)},
 			N:       n,
+			Addr:    &net.UDPAddr{},
 			OOB:     make([]byte, 2),
 		}
 		binary.LittleEndian.PutUint16(msg.OOB, uint16(gso))
@@ -233,18 +234,27 @@ func Test_splitCoalescedMessages(t *testing.T) {
 
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := splitCoalescedMessages(tt.msgs, 2, mockGetGSOSize)
-			if err != nil && !tt.wantErr {
+			sizes := make([]int, len(tt.msgs))
+			got, err := new(StdNetBind).splitCoalescedMessages(tt.msgs[tt.firstMsgAt:], messageBuffers(tt.msgs), sizes, make([]Endpoint, len(tt.msgs)), tt.firstMsgAt, mockGetGSOSize)
+			if (err != nil) != tt.wantErr {
 				t.Fatalf("err: %v", err)
 			}
 			if got != tt.wantNumEval {
 				t.Fatalf("got to eval: %d want: %d", got, tt.wantNumEval)
 			}
-			for i, msg := range tt.msgs {
-				if msg.N != tt.wantMsgLens[i] {
-					t.Fatalf("msg[%d].N: %d want: %d", i, msg.N, tt.wantMsgLens[i])
+			for i, size := range sizes {
+				if size != tt.wantMsgLens[i] {
+					t.Fatalf("msg[%d].N: %d want: %d", i, size, tt.wantMsgLens[i])
 				}
 			}
 		})
 	}
+}
+
+func messageBuffers(msgs []ipv6.Message) [][]byte {
+	bufs := make([][]byte, len(msgs))
+	for i := range msgs {
+		bufs[i] = msgs[i].Buffers[0]
+	}
+	return bufs
 }

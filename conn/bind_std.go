@@ -211,14 +211,18 @@ again:
 }
 
 func (s *StdNetBind) putMessages(msgs *[]ipv6.Message, used int) {
-	for i := range (*msgs)[:used] {
-		m := &(*msgs)[i]
+	resetMessages((*msgs)[:used])
+	s.msgsPool.Put(msgs)
+}
+
+func resetMessages(msgs []ipv6.Message) {
+	for i := range msgs {
+		m := &msgs[i]
 		m.Buffers[0] = nil
 		m.OOB = m.OOB[:0]
 		m.Addr = nil
 		m.N, m.NN, m.Flags = 0, 0, 0
 	}
-	s.msgsPool.Put(msgs)
 }
 
 func (s *StdNetBind) getMessages() *[]ipv6.Message {
@@ -246,51 +250,61 @@ func (s *StdNetBind) receiveIP(
 	sizes []int,
 	eps []Endpoint,
 ) (n int, err error) {
-	msgs := s.getMessages()
-	for i := range bufs {
-		(*msgs)[i].Buffers[0] = bufs[i]
-		(*msgs)[i].OOB = (*msgs)[i].OOB[:cap((*msgs)[i].OOB)]
+	if len(bufs) == 0 {
+		return 0, nil
 	}
-	// GRO reads into the tail of the batch before splitting into the front.
-	defer s.putMessages(msgs, len(*msgs))
+	msgs := s.getMessages()
+	batch := (*msgs)[:len(bufs)]
+	const batched = runtime.GOOS == "linux" || runtime.GOOS == "android"
+	// With GRO only the tail descriptors are passed to the kernel.
+	readAt := 0
+	if batched && rxOffload {
+		readAt = max(0, len(batch)-IdealBatchSize/udpSegmentMaxDatagrams)
+	}
+	for i := readAt; i < len(batch); i++ {
+		m := &batch[i]
+		m.Buffers[0] = bufs[i]
+		m.OOB = m.OOB[:cap(m.OOB)]
+	}
+	// The first segment always belongs in bufs[0]. Receive it in place,
+	// keeping later datagrams at the end until their segments are consumed.
+	if readAt > 0 && len(bufs[0]) >= len(bufs[readAt]) {
+		batch[readAt].Buffers[0] = bufs[0]
+	}
+	// Only the kernel read slots reference caller buffers.
+	defer func() {
+		resetMessages(batch[readAt:])
+		s.msgsPool.Put(msgs)
+	}()
 	var numMsgs int
-	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
-		if rxOffload {
-			readAt := len(*msgs) - (IdealBatchSize / udpSegmentMaxDatagrams)
-			numMsgs, err = br.ReadBatch((*msgs)[readAt:], 0)
-			if err != nil {
-				return 0, err
-			}
-			numMsgs, err = splitCoalescedMessages(*msgs, readAt, getGSOSize)
-			if err != nil {
-				return 0, err
-			}
-		} else {
-			numMsgs, err = br.ReadBatch(*msgs, 0)
-			if err != nil {
-				return 0, err
-			}
+	if batched {
+		numMsgs, err = br.ReadBatch(batch[readAt:], 0)
+		if err == nil && rxOffload {
+			return s.splitCoalescedMessages(batch[readAt:readAt+numMsgs], bufs, sizes, eps, readAt, getGSOSize)
 		}
 	} else {
-		msg := &(*msgs)[0]
+		msg := &batch[0]
 		msg.N, msg.NN, _, msg.Addr, err = conn.ReadMsgUDP(msg.Buffers[0], msg.OOB)
-		if err != nil {
-			return 0, err
-		}
 		numMsgs = 1
 	}
+	if err != nil {
+		return 0, err
+	}
+	// Endpoints can outlive the batch through roaming. Allocate in small
+	// groups so retaining a single endpoint cannot pin an entire batch.
+	var endpoints []StdNetEndpoint
 	for i := 0; i < numMsgs; i++ {
 		msg := &(*msgs)[i]
 		sizes[i] = msg.N
 		if sizes[i] == 0 {
 			continue
 		}
-		addrPort := msg.Addr.(*net.UDPAddr).AddrPort()
-		ep := &StdNetEndpoint{AddrPort: addrPort} // TODO: remove allocation
-		getSrcFromControl(msg.OOB[:msg.NN], ep)
-		if s.trafficClass.ECN {
-			ep.ecn = getTrafficClass(msg.OOB[:msg.NN]) & 3
+		if len(endpoints) == 0 {
+			endpoints = make([]StdNetEndpoint, min(8, numMsgs-i))
 		}
+		ep := &endpoints[0]
+		endpoints = endpoints[1:]
+		s.readEndpoint(ep, msg)
 		eps[i] = ep
 	}
 	return numMsgs, nil
@@ -537,47 +551,51 @@ func coalesceMessages(addr *net.UDPAddr, ep *StdNetEndpoint, bufs [][]byte, msgs
 
 type getGSOFunc func(control []byte) (int, error)
 
-func splitCoalescedMessages(msgs []ipv6.Message, firstMsgAt int, getGSO getGSOFunc) (n int, err error) {
-	for i := firstMsgAt; i < len(msgs); i++ {
+func (s *StdNetBind) readEndpoint(ep *StdNetEndpoint, msg *ipv6.Message) {
+	ep.AddrPort = msg.Addr.(*net.UDPAddr).AddrPort()
+	control := msg.OOB[:msg.NN]
+	getSrcFromControl(control, ep)
+	if s.trafficClass.ECN {
+		ep.ecn = getTrafficClass(control) & 3
+	}
+}
+
+// A GRO datagram has one address, packet info and traffic class. Decode these
+// once, but give each segment an independent endpoint for roaming and ClearSrc.
+func (s *StdNetBind) splitCoalescedMessages(msgs []ipv6.Message, bufs [][]byte, sizes []int, eps []Endpoint, firstMsgAt int, getGSO getGSOFunc) (int, error) {
+	n := 0
+	var endpoints []StdNetEndpoint
+	for i := range msgs {
 		msg := &msgs[i]
 		if msg.N == 0 {
-			return n, err
+			return n, nil
 		}
-		var (
-			gsoSize    int
-			start      int
-			end        = msg.N
-			numToSplit = 1
-		)
-		gsoSize, err = getGSO(msg.OOB[:msg.NN])
+		size, err := getGSO(msg.OOB[:msg.NN])
 		if err != nil {
 			return n, err
 		}
-		if gsoSize > 0 {
-			numToSplit = (msg.N + gsoSize - 1) / gsoSize
-			end = gsoSize
+		if size == 0 || size > msg.N {
+			size = msg.N
 		}
-		for j := 0; j < numToSplit; j++ {
-			if n > i {
+		var ep StdNetEndpoint
+		s.readEndpoint(&ep, msg)
+		payload := msg.Buffers[0][:msg.N]
+		for len(payload) > 0 {
+			if n > firstMsgAt+i {
 				return n, errors.New("splitting coalesced packet resulted in overflow")
 			}
-			copied := copy(msgs[n].Buffers[0], msg.Buffers[0][start:end])
-			msgs[n].N = copied
-			msgs[n].Addr = msg.Addr
-			// All GRO segments share the outer traffic class and packet info.
-			msgs[n].NN = copy(msgs[n].OOB, msg.OOB[:msg.NN])
-			start = end
-			end += gsoSize
-			if end > msg.N {
-				end = msg.N
+			if len(endpoints) == 0 {
+				// Include one slot for each unread datagram.
+				remaining := (len(payload)+size-1)/size + len(msgs) - i - 1
+				endpoints = make([]StdNetEndpoint, min(8, remaining))
 			}
+			end := min(size, len(payload))
+			sizes[n] = copy(bufs[n], payload[:end])
+			payload = payload[end:]
+			endpoints[0] = ep
+			eps[n] = &endpoints[0]
+			endpoints = endpoints[1:]
 			n++
-		}
-		if i != n-1 {
-			// It is legal for bytes to move within msg.Buffers[0] as a result
-			// of splitting, so we only zero the source msg len when it is not
-			// the destination of the last split operation above.
-			msg.N = 0
 		}
 	}
 	return n, nil
