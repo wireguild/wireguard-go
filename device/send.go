@@ -498,7 +498,16 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 		classes = make([]byte, 0, maxBatchSize)
 	}
 
-	for elemsContainer := range peer.queue.outbound.c {
+	// Do not wait for additional packets or exceed the bind's send limit.
+	canPair := device.net.bind.BatchSize() >= 2
+	var pending *QueueOutboundElementsContainer
+	var stop bool
+	for !stop {
+		elemsContainer := pending
+		pending = nil
+		if elemsContainer == nil {
+			elemsContainer = <-peer.queue.outbound.c
+		}
 		bufs = bufs[:0]
 		classes = classes[:0]
 		if elemsContainer == nil {
@@ -524,6 +533,9 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 			mask = 0xfc
 		}
 		elemsContainer.Lock()
+		if canPair && len(elemsContainer.elems) == 1 {
+			pending, stop = device.pairReady(elemsContainer, peer.queue.outbound.c)
+		}
 		for _, elem := range elemsContainer.elems {
 			if len(elem.packet) != MessageKeepaliveSize {
 				dataSent = true
@@ -558,4 +570,26 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 
 		peer.keepKeyFreshSending()
 	}
+}
+
+// pairReady combines two single packets only when both are already encrypted.
+// Keep a larger or unfinished batch at the front of the queue for the next send.
+func (device *Device) pairReady(head *QueueOutboundElementsContainer, queue <-chan *QueueOutboundElementsContainer) (pending *QueueOutboundElementsContainer, stop bool) {
+	select {
+	case next := <-queue:
+		if next == nil {
+			return nil, true
+		}
+		if !next.TryLock() {
+			return next, false
+		}
+		if len(next.elems) != 1 {
+			next.Unlock()
+			return next, false
+		}
+		head.elems = append(head.elems, next.elems[0])
+		device.PutOutboundElementsContainer(next)
+	default:
+	}
+	return nil, false
 }
