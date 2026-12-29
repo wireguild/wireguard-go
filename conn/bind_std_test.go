@@ -82,8 +82,8 @@ func Test_coalesceMessages(t *testing.T) {
 				make([]byte, 2, 2),
 				make([]byte, 2, 2),
 			},
-			wantLens: []int{4, 2},
-			wantGSO:  []int{2, 0},
+			wantLens: []int{6},
+			wantGSO:  []int{2},
 		},
 	}
 
@@ -106,9 +106,12 @@ func Test_coalesceMessages(t *testing.T) {
 				if msgs[i].Addr != addr {
 					t.Errorf("msgs[%d].Addr != passed addr", i)
 				}
-				gotLen := len(msgs[i].Buffers[0])
+				gotLen := 0
+				for _, part := range msgs[i].Buffers {
+					gotLen += len(part)
+				}
 				if gotLen != tt.wantLens[i] {
-					t.Errorf("len(msgs[%d].Buffers[0]) %d != %d", i, gotLen, tt.wantLens[i])
+					t.Errorf("total length of msgs[%d].Buffers %d != %d", i, gotLen, tt.wantLens[i])
 				}
 				gotGSO, err := mockGetGSOSize(msgs[i].OOB)
 				if err != nil {
@@ -257,4 +260,33 @@ func messageBuffers(msgs []ipv6.Message) [][]byte {
 		bufs[i] = msgs[i].Buffers[0]
 	}
 	return bufs
+}
+
+func TestGSOBufferOwnership(t *testing.T) {
+	bind := NewStdNetBind().(*StdNetBind)
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 42}
+	bufs := [][]byte{{1, 2}, {3, 4}, {5}}
+	msgs := bind.getMessages()
+	m := &(*msgs)[0]
+	m.OOB = make([]byte, 0, 2)
+	n := coalesceMessages(addr, &StdNetEndpoint{AddrPort: addr.AddrPort()}, bufs, *msgs, mockSetGSOSize, nil, 0)
+	if n != 1 || len(m.Buffers) != len(bufs) {
+		t.Fatal("expected one vector message")
+	}
+	parts := m.Buffers
+	for i, part := range parts {
+		if &part[0] != &bufs[i][0] || len(part) != len(bufs[i]) {
+			t.Fatalf("segment %d copied or reordered", i)
+		}
+	}
+	resetGSOVectors((*msgs)[:n])
+	resetMessages((*msgs)[:n])
+	for i, part := range parts {
+		if part != nil || bufs[i] == nil {
+			t.Fatalf("incorrect reset for segment %d", i)
+		}
+	}
+	if len(m.Buffers) != 1 {
+		t.Fatal("expected a single slot for retry")
+	}
 }

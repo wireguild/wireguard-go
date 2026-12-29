@@ -426,6 +426,9 @@ retry:
 	if offload {
 		used = coalesceMessages(ua, endpoint.(*StdNetEndpoint), bufs, *msgs, setGSOSize, classes, mask)
 		err = s.send(conn, br, (*msgs)[:used])
+		if used < len(bufs) {
+			resetGSOVectors((*msgs)[:used])
+		}
 		if err != nil && offload && errShouldDisableUDPGSO(err) {
 			offload = false
 			s.mu.Lock()
@@ -494,59 +497,55 @@ const (
 	udpSegmentMaxDatagrams = 64
 )
 
+// Drop extra references before a non-GSO retry or returning the messages to the pool.
+func resetGSOVectors(msgs []ipv6.Message) {
+	for i := range msgs {
+		clear(msgs[i].Buffers[1:])
+		msgs[i].Buffers = msgs[i].Buffers[:1]
+	}
+}
+
 type setGSOFunc func(control *[]byte, gsoSize uint16)
 
 func coalesceMessages(addr *net.UDPAddr, ep *StdNetEndpoint, bufs [][]byte, msgs []ipv6.Message, setGSO setGSOFunc, classes []byte, mask byte) int {
-	var (
-		base     = -1 // index of msg we are currently coalescing into
-		gsoSize  int  // segmentation size of msgs[base]
-		dgramCnt int  // number of dgrams coalesced into msgs[base]
-		endBatch bool // tracking flag to start a new batch on next iteration of bufs
-	)
+	is6 := ep.DstIP().Is6()
 	maxPayloadLen := maxIPv4PayloadLen
-	if ep.DstIP().Is6() {
+	if is6 {
 		maxPayloadLen = maxIPv6PayloadLen
 	}
-	for i, buf := range bufs {
-		if i > 0 {
-			msgLen := len(buf)
-			baseLenBefore := len(msgs[base].Buffers[0])
-			freeBaseCap := cap(msgs[base].Buffers[0]) - baseLenBefore
-			if (classes == nil || classes[i]&mask == classes[i-1]&mask) && msgLen+baseLenBefore <= maxPayloadLen &&
-				msgLen <= gsoSize &&
-				msgLen <= freeBaseCap &&
-				dgramCnt < udpSegmentMaxDatagrams &&
-				!endBatch {
-				msgs[base].Buffers[0] = append(msgs[base].Buffers[0], buf...)
-				if i == len(bufs)-1 {
-					setGSO(&msgs[base].OOB, uint16(gsoSize))
-				}
-				dgramCnt++
-				if msgLen < gsoSize {
-					// A smaller than gsoSize packet on the tail is legal, but
-					// it must end the batch.
-					endBatch = true
-				}
-				continue
+	n := 0
+	for start := 0; start < len(bufs); {
+		size := len(bufs[start])
+		total := size
+		end := start + 1
+		for end < len(bufs) && end-start < udpSegmentMaxDatagrams {
+			length := len(bufs[end])
+			if length == 0 || length > size || total+length > maxPayloadLen ||
+				(classes != nil && classes[end]&mask != classes[start]&mask) {
+				break
+			}
+			total += length
+			end++
+			if length < size {
+				break // Only the last segment may be short.
 			}
 		}
-		if dgramCnt > 1 {
-			setGSO(&msgs[base].OOB, uint16(gsoSize))
-		}
-		// Reset prior to incrementing base since we are preparing to start a
-		// new potential batch.
-		endBatch = false
-		base++
-		gsoSize = len(buf)
-		setSrcControl(&msgs[base].OOB, ep)
+		msg := &msgs[n]
+		msg.Addr = addr
+		setSrcControl(&msg.OOB, ep)
 		if classes != nil {
-			setTrafficClass(&msgs[base].OOB, ep.DstIP().Is6(), classes[i]&mask)
+			setTrafficClass(&msg.OOB, is6, classes[start]&mask)
 		}
-		msgs[base].Buffers[0] = buf
-		msgs[base].Addr = addr
-		dgramCnt = 1
+		// sendmmsg gathers the original datagrams into one UDP_SEGMENT message.
+		msg.Buffers[0] = bufs[start]
+		if end-start > 1 {
+			msg.Buffers = append(msg.Buffers, bufs[start+1:end]...)
+			setGSO(&msg.OOB, uint16(size))
+		}
+		n++
+		start = end
 	}
-	return base + 1
+	return n
 }
 
 type getGSOFunc func(control []byte) (int, error)
