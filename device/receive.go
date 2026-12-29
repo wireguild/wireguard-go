@@ -26,12 +26,16 @@ type QueueHandshakeElement struct {
 	buffer   *[MaxMessageSize]byte
 }
 
+type mediumBuffer [8192]byte
+
 type QueueInboundElement struct {
+	medium   *mediumBuffer
 	buffer   *[MaxMessageSize]byte
 	packet   []byte
 	counter  uint64
 	keypair  *Keypair
 	endpoint conn.Endpoint
+	small    [256]byte
 }
 
 type QueueInboundElementsContainer struct {
@@ -45,6 +49,7 @@ type QueueInboundElementsContainer struct {
 // It also reduces the possible collateral damage from use-after-free bugs.
 func (elem *QueueInboundElement) clearPointers() {
 	elem.buffer = nil
+	elem.medium = nil
 	elem.packet = nil
 	elem.keypair = nil
 	elem.endpoint = nil
@@ -283,8 +288,21 @@ func (device *Device) processIncoming(batch *receiveBatch, elemsByPeer *peerBatc
 			// create work element
 			peer := value.peer
 			elem := device.GetInboundElement()
-			elem.packet = packet
-			elem.buffer = bufsArrs[i]
+			// Keep space for a batch of this segment size after TUN GRO.
+			switch {
+			case size <= len(elem.small)/count:
+				elem.packet = elem.small[:size]
+				copy(elem.packet, packet)
+			case MaxMessageSize > len(mediumBuffer{}) && size <= len(mediumBuffer{})/count:
+				elem.medium = device.pool.mediumBuffers.Get().(*mediumBuffer)
+				elem.packet = elem.medium[:size]
+				copy(elem.packet, packet)
+			default:
+				elem.packet = packet
+				elem.buffer = bufsArrs[i]
+				bufsArrs[i] = device.GetMessageBuffer()
+				bufs[i] = bufsArrs[i][:]
+			}
 			elem.keypair = keypair
 			elem.endpoint = endpoints[i]
 			elem.counter = 0
@@ -295,8 +313,6 @@ func (device *Device) processIncoming(batch *receiveBatch, elemsByPeer *peerBatc
 				slot.container.Lock()
 			}
 			slot.container.elems = append(slot.container.elems, elem)
-			bufsArrs[i] = device.GetMessageBuffer()
-			bufs[i] = bufsArrs[i][:]
 			continue
 
 		// otherwise it is a fixed size & handshake related packet
@@ -340,8 +356,7 @@ func (device *Device) processIncoming(batch *receiveBatch, elemsByPeer *peerBatc
 			device.queue.decryption.c <- elemsContainer
 		} else {
 			for _, elem := range elemsContainer.elems {
-				device.PutMessageBuffer(elem.buffer)
-				device.PutInboundElement(elem)
+				device.releaseInboundElement(elem)
 			}
 			device.PutInboundElementsContainer(elemsContainer)
 		}
@@ -626,7 +641,13 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 					continue
 				}
 			}
-			bufs = append(bufs, elem.buffer[:MessageTransportOffsetContent+len(elem.packet)])
+			buf := elem.small[:]
+			if elem.buffer != nil {
+				buf = elem.buffer[:]
+			} else if elem.medium != nil {
+				buf = elem.medium[:]
+			}
+			bufs = append(bufs, buf[:MessageTransportOffsetContent+len(elem.packet)])
 		}
 
 		peer.rxBytes.Add(rxBytesLen)
@@ -646,8 +667,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 			}
 		}
 		for _, elem := range elemsContainer.elems {
-			device.PutMessageBuffer(elem.buffer)
-			device.PutInboundElement(elem)
+			device.releaseInboundElement(elem)
 		}
 		bufs = bufs[:0]
 		device.PutInboundElementsContainer(elemsContainer)

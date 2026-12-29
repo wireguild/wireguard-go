@@ -72,6 +72,7 @@ type Device struct {
 		inboundElementsContainer  *WaitPool
 		outboundElementsContainer *WaitPool
 		messageBuffers            *WaitPool
+		mediumBuffers             sync.Pool
 		inboundElements           *WaitPool
 		outboundElements          *WaitPool
 	}

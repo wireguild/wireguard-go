@@ -55,6 +55,7 @@ func (device *Device) PopulatePools() {
 		s := make([]*QueueOutboundElement, 0, device.BatchSize())
 		return &QueueOutboundElementsContainer{elems: s}
 	})
+	device.pool.mediumBuffers.New = func() any { return new(mediumBuffer) }
 	device.pool.messageBuffers = NewWaitPool(PreallocatedBuffersPerPool, func() any {
 		return new([MaxMessageSize]byte)
 	})
@@ -121,6 +122,16 @@ func (device *Device) GetOutboundElement() *QueueOutboundElement {
 func (device *Device) PutOutboundElement(elem *QueueOutboundElement) {
 	elem.clearPointers()
 	device.pool.outboundElements.Put(elem)
+}
+
+func (device *Device) releaseInboundElement(elem *QueueInboundElement) {
+	if elem.buffer != nil {
+		device.PutMessageBuffer(elem.buffer)
+	}
+	if elem.medium != nil {
+		device.pool.mediumBuffers.Put(elem.medium)
+	}
+	device.PutInboundElement(elem)
 }
 
 func (device *Device) releaseOutboundElement(elem *QueueOutboundElement) {

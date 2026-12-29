@@ -648,7 +648,7 @@ func TestBatchSize(t *testing.T) {
 func TestReceiveMixedPacketSizes(t *testing.T) {
 	pair := genTestPair(t, true)
 	pair.Send(t, Ping, nil)
-	// Exercise the outbound inline limit and full-size buffers.
+	// A 224-byte inner packet fills the compact buffer including transport overhead.
 	for _, size := range []int{49, 50, 224, 225, 32, 1420, 64} {
 		packet := tuntest.PingWithPayload(bytes.Repeat([]byte{byte(size)}, size-28), pair[0].ip, pair[1].ip)
 		pair[1].tun.Outbound <- packet
