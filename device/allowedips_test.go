@@ -39,31 +39,34 @@ func TestCommonBits(t *testing.T) {
 	}
 }
 
-func benchmarkTrie(peerNumber, addressNumber, _ int, b *testing.B) {
+func benchmarkTrie(peerNumber, addressNumber, addressLength int, b *testing.B) {
 	var trie *trieEntry
 	var peers []*Peer
 	root := parentIndirection{&trie, 2}
 
 	rng := rand.New(rand.NewSource(1))
 
-	const AddressLength = 4
-
 	for n := 0; n < peerNumber; n++ {
 		peers = append(peers, &Peer{})
 	}
 
 	for n := 0; n < addressNumber; n++ {
-		var addr [AddressLength]byte
-		rng.Read(addr[:])
-		cidr := uint8(rng.Uint32() % (AddressLength * 8))
+		addr := make([]byte, addressLength)
+		rng.Read(addr)
+		cidr := uint8(rng.Uint32() % uint32(addressLength*8))
 		index := rng.Int() % peerNumber
-		root.insert(addr[:], cidr, peers[index])
+		root.insert(addr, cidr, peers[index])
 	}
 
-	for n := 0; n < b.N; n++ {
-		var addr [AddressLength]byte
-		rng.Read(addr[:])
-		trie.lookup(addr[:])
+	// Keep random address generation out of the lookup measurement.
+	var queries [4096][net.IPv6len]byte
+	for i := range queries {
+		rng.Read(queries[i][:addressLength])
+	}
+	i := 0
+	for b.Loop() {
+		trie.lookup(queries[i][:addressLength])
+		i = (i + 1) % len(queries)
 	}
 }
 

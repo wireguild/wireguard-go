@@ -22,7 +22,7 @@ func Ping(dst, src netip.Addr) []byte {
 	binary.BigEndian.PutUint16(payload[0:], localPort)
 	binary.BigEndian.PutUint16(payload[2:], seq)
 
-	return genICMPv4(payload, dst, src)
+	return PingWithPayload(payload, dst, src)
 }
 
 // Checksum is the "internet checksum" from https://tools.ietf.org/html/rfc1071.
@@ -40,7 +40,8 @@ func checksum(buf []byte, initial uint16) uint16 {
 	return ^uint16(v)
 }
 
-func genICMPv4(payload []byte, dst, src netip.Addr) []byte {
+// PingWithPayload builds an IPv4 echo request with the given ICMP body.
+func PingWithPayload(payload []byte, dst, src netip.Addr) []byte {
 	const (
 		icmpv4ProtocolNumber = 1
 		icmpv4Echo           = 8
@@ -56,12 +57,13 @@ func genICMPv4(payload []byte, dst, src netip.Addr) []byte {
 	pkt := make([]byte, headerSize+len(payload))
 
 	ip := pkt[0:ipv4Size]
-	icmpv4 := pkt[ipv4Size : ipv4Size+icmpv4Size]
+	icmpv4 := pkt[ipv4Size:]
 
 	// https://tools.ietf.org/html/rfc792
 	icmpv4[0] = icmpv4Echo // type
 	icmpv4[1] = 0          // code
-	chksum := ^checksum(icmpv4, checksum(payload, 0))
+	copy(icmpv4[icmpv4Size:], payload)
+	chksum := checksum(icmpv4, 0)
 	binary.BigEndian.PutUint16(icmpv4[icmpv4ChecksumOffset:], chksum)
 
 	// https://tools.ietf.org/html/rfc760 section 3.1
@@ -72,10 +74,9 @@ func genICMPv4(payload []byte, dst, src netip.Addr) []byte {
 	ip[9] = icmpv4ProtocolNumber
 	copy(ip[12:], src.AsSlice())
 	copy(ip[16:], dst.AsSlice())
-	chksum = ^checksum(ip[:], 0)
+	chksum = checksum(ip, 0)
 	binary.BigEndian.PutUint16(ip[ipv4ChecksumOffset:], chksum)
 
-	copy(pkt[headerSize:], payload)
 	return pkt
 }
 

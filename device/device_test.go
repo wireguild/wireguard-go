@@ -8,6 +8,7 @@ package device
 import (
 	"bytes"
 	"encoding/hex"
+	"flag"
 	"fmt"
 	"io"
 	"math/rand"
@@ -16,7 +17,6 @@ import (
 	"runtime"
 	"runtime/pprof"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -443,48 +443,112 @@ func BenchmarkLatency(b *testing.B) {
 	}
 }
 
+// BenchmarkThroughput drives the sender as fast as possible, including
+// runs with loss. Compare delivered packets/s alongside packet-loss.
 func BenchmarkThroughput(b *testing.B) {
-	pair := genTestPair(b, true)
+	benchmarkPacketSizes(b, 0)
+}
 
-	// Establish a connection.
+var losslessPPS = flag.Int("device.pps", 200000, "target packets/s for BenchmarkLosslessThroughput")
+
+// BenchmarkLosslessThroughput checks delivery at a selected offered load.
+// Sweep -device.pps with a fixed packet count (e.g. -benchtime=300000x).
+// Backpressure may limit offered/s below the target even without loss.
+func BenchmarkLosslessThroughput(b *testing.B) {
+	if *losslessPPS <= 0 {
+		b.Fatal("-device.pps must be positive")
+	}
+	benchmarkPacketSizes(b, *losslessPPS)
+}
+
+func benchmarkPacketSizes(b *testing.B, pps int) {
+	for _, size := range []int{32, 512, tuntest.DefaultMTU} {
+		b.Run(fmt.Sprintf("%d", size), func(b *testing.B) {
+			benchmarkThroughput(b, size, pps)
+		})
+	}
+}
+
+func benchmarkThroughput(b *testing.B, size, pps int) {
+	pair := genTestPair(b, true)
 	pair.Send(b, Ping, nil)
 	pair.Send(b, Pong, nil)
 
-	// Measure how long it takes to receive b.N packets,
-	// starting when we receive the first packet.
-	var recv atomic.Uint64
-	var elapsed time.Duration
-	var wg sync.WaitGroup
-	wg.Add(1)
+	// The IPv4 and ICMP echo headers occupy 28 bytes.
+	ping := tuntest.PingWithPayload(make([]byte, size-28), pair[0].ip, pair[1].ip)
+	if len(ping) != size {
+		b.Fatalf("packet size = %d, want %d", len(ping), size)
+	}
+	in := pair[0].tun.Inbound
+	out := pair[1].tun.Outbound
+	done := make(chan struct{})
+	expired := make(chan struct{})
+	var received int
+	var last time.Time
 	go func() {
-		defer wg.Done()
-		var start time.Time
-		for {
-			<-pair[0].tun.Inbound
-			new := recv.Add(1)
-			if new == 1 {
-				start = time.Now()
-			}
-			// Careful! Don't change this to else if; b.N can be equal to 1.
-			if new == uint64(b.N) {
-				elapsed = time.Since(start)
+		defer close(done)
+		for received < b.N {
+			select {
+			case packet := <-in:
+				if !bytes.Equal(packet, ping) {
+					b.Error("unexpected packet")
+					continue
+				}
+				received++
+				last = time.Now()
+			case <-expired:
 				return
 			}
 		}
 	}()
 
-	// Send packets as fast as we can until we've received enough.
-	ping := tuntest.Ping(pair[0].ip, pair[1].ip)
-	pingc := pair[1].tun.Outbound
-	var sent uint64
-	for recv.Load() != uint64(b.N) {
-		sent++
-		pingc <- ping
+	port := pair[0].dev.ListenPort()
+	before := benchmarkUDPStats(b, port)
+	b.ReportAllocs()
+	b.ResetTimer()
+	start := time.Now()
+	if pps == 0 {
+		for range b.N {
+			out <- ping
+		}
+	} else {
+		// Pace small batches against absolute deadlines to avoid accumulating
+		// sleep overhead. The measured rate includes sender backpressure.
+		batch := min(64, max(1, pps/1000))
+		for i := range b.N {
+			if i%batch == 0 {
+				time.Sleep(time.Until(start.Add(time.Duration(i) * time.Second / time.Duration(pps))))
+			}
+			out <- ping
+		}
 	}
-	wg.Wait()
-
+	sent := time.Now()
+	// Allow queued packets to arrive after the final send. Count only
+	// packets still missing at the deadline as lost.
+	timer := time.AfterFunc(time.Second, func() { close(expired) })
+	<-done
+	timer.Stop()
+	b.StopTimer()
+	deltas := benchmarkUDPStats(b, port).delta(before)
+	for name, count := range deltas {
+		b.ReportMetric(float64(count), name)
+	}
+	offered := float64(b.N) / sent.Sub(start).Seconds()
+	if received == 0 || (pps > 0 && received != b.N) {
+		b.Fatalf("lost %d/%d packets at %.0f offered/s, UDP counters %v", b.N-received, b.N, offered, deltas)
+	}
+	// Exclude idle time waiting for missing packets from delivery rate.
+	if last.Before(sent) {
+		last = sent
+	}
+	elapsed := last.Sub(start)
 	b.ReportMetric(float64(elapsed)/float64(b.N), "ns/op")
-	b.ReportMetric(1-float64(b.N)/float64(sent), "packet-loss")
+	if pps > 0 {
+		b.ReportMetric(float64(pps), "target/s")
+	}
+	b.ReportMetric(offered, "offered/s")
+	b.ReportMetric(float64(received)/elapsed.Seconds(), "packets/s")
+	b.ReportMetric(float64(b.N-received)/float64(b.N), "packet-loss")
 }
 
 func BenchmarkUAPIGet(b *testing.B) {
