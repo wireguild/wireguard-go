@@ -310,15 +310,34 @@ func (s *StdNetBind) receiveIP(
 	return numMsgs, nil
 }
 
-func (s *StdNetBind) makeReceiveIPv4(pc *ipv4.PacketConn, conn *net.UDPConn, rxOffload bool) ReceiveFunc {
-	return func(bufs [][]byte, sizes []int, eps []Endpoint) (n int, err error) {
+func (s *StdNetBind) makeReceiver(pc batchReader, conn *net.UDPConn, rxOffload bool) ReceiveFunc {
+	if rxOffload {
+		if reader := newGROReader(conn); reader != nil {
+			// The socket owns the address storage until receiveIP has copied it.
+			var mu sync.Mutex
+			return func(bufs [][]byte, sizes []int, eps []Endpoint) (int, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return s.receiveIP(reader, conn, true, bufs, sizes, eps)
+			}
+		}
+	}
+	return func(bufs [][]byte, sizes []int, eps []Endpoint) (int, error) {
 		return s.receiveIP(pc, conn, rxOffload, bufs, sizes, eps)
 	}
 }
 
-func (s *StdNetBind) makeReceiveIPv6(pc *ipv6.PacketConn, conn *net.UDPConn, rxOffload bool) ReceiveFunc {
+func (s *StdNetBind) makeReceiveIPv4(pc *ipv4.PacketConn, conn *net.UDPConn, rxOffload bool) ReceiveFunc {
+	recv := s.makeReceiver(pc, conn, rxOffload)
 	return func(bufs [][]byte, sizes []int, eps []Endpoint) (n int, err error) {
-		return s.receiveIP(pc, conn, rxOffload, bufs, sizes, eps)
+		return recv(bufs, sizes, eps)
+	}
+}
+
+func (s *StdNetBind) makeReceiveIPv6(pc *ipv6.PacketConn, conn *net.UDPConn, rxOffload bool) ReceiveFunc {
+	recv := s.makeReceiver(pc, conn, rxOffload)
+	return func(bufs [][]byte, sizes []int, eps []Endpoint) (n int, err error) {
+		return recv(bufs, sizes, eps)
 	}
 }
 
