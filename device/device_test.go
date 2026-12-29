@@ -644,3 +644,21 @@ func TestBatchSize(t *testing.T) {
 		t.Errorf("expected batch size %d, got %d", want, got)
 	}
 }
+
+func TestReceiveMixedPacketSizes(t *testing.T) {
+	pair := genTestPair(t, true)
+	pair.Send(t, Ping, nil)
+	// Exercise the outbound inline limit and full-size buffers.
+	for _, size := range []int{49, 50, 224, 225, 32, 1420, 64} {
+		packet := tuntest.PingWithPayload(bytes.Repeat([]byte{byte(size)}, size-28), pair[0].ip, pair[1].ip)
+		pair[1].tun.Outbound <- packet
+		select {
+		case got := <-pair[0].tun.Inbound:
+			if !bytes.Equal(packet, got) {
+				t.Fatalf("packet of size %d changed", size)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("packet of size %d lost", size)
+		}
+	}
+}

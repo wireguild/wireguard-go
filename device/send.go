@@ -46,10 +46,11 @@ import (
 
 type QueueOutboundElement struct {
 	trafficClass byte
-	buffer       *[MaxMessageSize]byte // slice holding the packet data
-	packet       []byte                // slice of "buffer" (always!)
+	buffer       *[MaxMessageSize]byte // nil for inline packets
+	packet       []byte                // slice of buffer or small
 	nonce        uint64                // nonce for encryption
 	keypair      *Keypair              // keypair for encryption
+	small        [96]byte
 }
 
 type QueueOutboundElementsContainer struct {
@@ -60,9 +61,6 @@ type QueueOutboundElementsContainer struct {
 func (device *Device) NewOutboundElement() *QueueOutboundElement {
 	elem := device.GetOutboundElement()
 	elem.buffer = device.GetMessageBuffer()
-	elem.nonce = 0
-	elem.trafficClass = 0
-	// keypair was cleared (if necessary) by clearPointers.
 	return elem
 }
 
@@ -80,15 +78,14 @@ func (elem *QueueOutboundElement) clearPointers() {
  */
 func (peer *Peer) SendKeepalive() {
 	if len(peer.queue.staged) == 0 && peer.isRunning.Load() {
-		elem := peer.device.NewOutboundElement()
+		elem := peer.device.GetOutboundElement()
 		elemsContainer := peer.device.GetOutboundElementsContainer()
 		elemsContainer.elems = append(elemsContainer.elems, elem)
 		select {
 		case peer.queue.staged <- elemsContainer:
 			peer.device.log.Verbosef("%v - Sending keepalive packet", peer)
 		default:
-			peer.device.PutMessageBuffer(elem.buffer)
-			peer.device.PutOutboundElement(elem)
+			peer.device.releaseOutboundElement(elem)
 			peer.device.PutOutboundElementsContainer(elemsContainer)
 		}
 	}
@@ -213,7 +210,7 @@ func (device *Device) RoutineReadFromTUN() {
 	device.log.Verbosef("Routine: TUN reader - started")
 
 	var (
-		batchSize   = device.BatchSize()
+		batchSize   = device.tun.device.BatchSize()
 		readErr     error
 		elems       = make([]*QueueOutboundElement, batchSize)
 		bufs        = make([][]byte, batchSize)
@@ -231,8 +228,7 @@ func (device *Device) RoutineReadFromTUN() {
 	defer func() {
 		for _, elem := range elems {
 			if elem != nil {
-				device.PutMessageBuffer(elem.buffer)
-				device.PutOutboundElement(elem)
+				device.releaseOutboundElement(elem)
 			}
 		}
 	}()
@@ -280,8 +276,18 @@ func (device *Device) RoutineReadFromTUN() {
 				slot.container = device.GetOutboundElementsContainer()
 			}
 			slot.container.elems = append(slot.container.elems, elem)
-			elems[i] = device.NewOutboundElement()
-			bufs[i] = elems[i].buffer[:]
+			// Leave room for the header, maximum padding and authentication tag.
+			if len(elem.packet) <= len(elem.small)-MessageTransportSize-(PaddingMultiple-1) {
+				next := device.GetOutboundElement()
+				next.buffer, elem.buffer = elem.buffer, nil
+				elems[i] = next
+				dst := elem.small[offset : offset+len(elem.packet)]
+				copy(dst, elem.packet)
+				elem.packet = dst
+			} else {
+				elems[i] = device.NewOutboundElement()
+				bufs[i] = elems[i].buffer[:]
+			}
 		}
 
 		for _, group := range elemsByPeer.groups {
@@ -291,8 +297,7 @@ func (device *Device) RoutineReadFromTUN() {
 				peer.SendStagedPackets()
 			} else {
 				for _, elem := range elemsForPeer.elems {
-					device.PutMessageBuffer(elem.buffer)
-					device.PutOutboundElement(elem)
+					device.releaseOutboundElement(elem)
 				}
 				device.PutOutboundElementsContainer(elemsForPeer)
 			}
@@ -328,8 +333,7 @@ func (peer *Peer) StagePackets(elems *QueueOutboundElementsContainer) {
 		select {
 		case tooOld := <-peer.queue.staged:
 			for _, elem := range tooOld.elems {
-				peer.device.PutMessageBuffer(elem.buffer)
-				peer.device.PutOutboundElement(elem)
+				peer.device.releaseOutboundElement(elem)
 			}
 			peer.device.PutOutboundElementsContainer(tooOld)
 		default:
@@ -394,8 +398,7 @@ top:
 				peer.device.queue.encryption.c <- elemsContainer
 			} else {
 				for _, elem := range elemsContainer.elems {
-					peer.device.PutMessageBuffer(elem.buffer)
-					peer.device.PutOutboundElement(elem)
+					peer.device.releaseOutboundElement(elem)
 				}
 				peer.device.PutOutboundElementsContainer(elemsContainer)
 			}
@@ -414,8 +417,7 @@ func (peer *Peer) FlushStagedPackets() {
 		select {
 		case elemsContainer := <-peer.queue.staged:
 			for _, elem := range elemsContainer.elems {
-				peer.device.PutMessageBuffer(elem.buffer)
-				peer.device.PutOutboundElement(elem)
+				peer.device.releaseOutboundElement(elem)
 			}
 			peer.device.PutOutboundElementsContainer(elemsContainer)
 		default:
@@ -451,7 +453,10 @@ func (device *Device) RoutineEncryption(id int) {
 	for elemsContainer := range device.queue.encryption.c {
 		for _, elem := range elemsContainer.elems {
 			// populate header fields
-			header := elem.buffer[:MessageTransportHeaderSize]
+			header := elem.small[:MessageTransportHeaderSize]
+			if elem.buffer != nil {
+				header = elem.buffer[:MessageTransportHeaderSize]
+			}
 
 			fieldType := header[0:4]
 			fieldReceiver := header[4:8]
@@ -508,8 +513,7 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 			// that we never accidentally keep timers alive longer than necessary.
 			elemsContainer.Lock()
 			for _, elem := range elemsContainer.elems {
-				device.PutMessageBuffer(elem.buffer)
-				device.PutOutboundElement(elem)
+				device.releaseOutboundElement(elem)
 			}
 			device.PutOutboundElementsContainer(elemsContainer)
 			continue
@@ -538,8 +542,7 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 			peer.timersDataSent()
 		}
 		for _, elem := range elemsContainer.elems {
-			device.PutMessageBuffer(elem.buffer)
-			device.PutOutboundElement(elem)
+			device.releaseOutboundElement(elem)
 		}
 		device.PutOutboundElementsContainer(elemsContainer)
 		if err != nil {

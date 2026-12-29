@@ -112,10 +112,20 @@ func (device *Device) PutInboundElement(elem *QueueInboundElement) {
 }
 
 func (device *Device) GetOutboundElement() *QueueOutboundElement {
-	return device.pool.outboundElements.Get().(*QueueOutboundElement)
+	elem := device.pool.outboundElements.Get().(*QueueOutboundElement)
+	elem.nonce = 0
+	elem.trafficClass = 0
+	return elem
 }
 
 func (device *Device) PutOutboundElement(elem *QueueOutboundElement) {
 	elem.clearPointers()
 	device.pool.outboundElements.Put(elem)
+}
+
+func (device *Device) releaseOutboundElement(elem *QueueOutboundElement) {
+	if elem.buffer != nil {
+		device.PutMessageBuffer(elem.buffer)
+	}
+	device.PutOutboundElement(elem)
 }
